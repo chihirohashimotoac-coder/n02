@@ -4,27 +4,23 @@ import PentathlonRulesButton from './PentathlonRulesButton';
 import { DISCIPLINE_RULE_TEXT } from '../../domain/pentathlon/ruleText';
 import type { PentathlonSession } from '../../domain/pentathlon/types';
 
+/** Without `actions` (試合履歴) the result is shown in place and read-only. */
 interface Props {
   session: PentathlonSession;
-  onPlayAgain: () => void;
-  onChooseAnother: () => void;
-  onUndo: () => void;
-  canUndo: boolean;
-  onExit: () => void;
+  actions?: {
+    onPlayAgain: () => void;
+    onChooseAnother: () => void;
+    onUndo: () => void;
+    canUndo: boolean;
+    onExit: () => void;
+  };
 }
 
 /**
  * Result screen for 個別練習: one discipline, judged on its own. No overall standing, no discipline
  * win count, and no path onward to another discipline - those belong to a full pentathlon.
  */
-export default function SingleGameResult({
-  session,
-  onPlayAgain,
-  onChooseAnother,
-  onUndo,
-  canUndo,
-  onExit,
-}: Props) {
+export default function SingleGameResult({ session, actions }: Props) {
   const record = session.records[session.records.length - 1];
   if (!record) return null;
 
@@ -32,7 +28,7 @@ export default function SingleGameResult({
   const isTwoPlayer = session.playerCount === 2;
 
   return (
-    <div className="pent-game-shell">
+    <div className={actions ? 'pent-game-shell' : 'pent-result-embedded'}>
       <div className="pent-play">
         <div className="section-heading">
           <div>
@@ -73,18 +69,22 @@ export default function SingleGameResult({
           label="ルール説明"
           {...DISCIPLINE_RULE_TEXT[record.id]}
         />
-        <button type="button" className="secondary-button" onClick={onUndo} disabled={!canUndo}>
-          完走直前へ戻す
-        </button>
-        <button type="button" className="primary-button" onClick={onPlayAgain}>
-          もう一度プレイ
-        </button>
-        <button type="button" className="secondary-button" onClick={onChooseAnother}>
-          別のゲームを選ぶ
-        </button>
-        <button type="button" className="text-button" onClick={onExit}>
-          メインメニューへ戻る
-        </button>
+        {actions && (
+          <>
+            <button type="button" className="secondary-button" onClick={actions.onUndo} disabled={!actions.canUndo}>
+              完走直前へ戻す
+            </button>
+            <button type="button" className="primary-button" onClick={actions.onPlayAgain}>
+              もう一度プレイ
+            </button>
+            <button type="button" className="secondary-button" onClick={actions.onChooseAnother}>
+              別のゲームを選ぶ
+            </button>
+            <button type="button" className="text-button" onClick={actions.onExit}>
+              メインメニューへ戻る
+            </button>
+          </>
+        )}
       </div>
     </div>
   );

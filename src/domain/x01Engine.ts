@@ -87,6 +87,11 @@ export interface X01MatchState extends X01CoreState {
   undo: X01CoreState[];
   legResult: { winner: 0 | 1 | null; darts: number; reason: LegEndReason } | null;
   matchWinner: 0 | 1 | null;
+  /**
+   * The id this match is recorded under in 試合履歴, given when the match starts (App). Kept in the
+   * saved match, so its result screen re-opened after a reload records the same game, not a second.
+   */
+  historyId?: string;
 }
 
 export function computeDefaultMaxRounds(startScore: number): number {

@@ -15,13 +15,16 @@ import {
   type PlayerIndex,
 } from '../../domain/practice/countUp';
 
+/** Without `actions` (試合履歴) the result is shown in place and read-only: no corrections. */
 interface Props {
   state: CountUpState;
-  onChange: (state: CountUpState) => void;
-  onPlayAgain: () => void;
-  /** Back to the COUNT-UP setup, where the settings and RECENT RESULTS are. */
-  onBackToSetup: () => void;
-  onBackToPractice: () => void;
+  actions?: {
+    onChange: (state: CountUpState) => void;
+    onPlayAgain: () => void;
+    /** Back to the COUNT-UP setup, where the settings and RECENT RESULTS are. */
+    onBackToSetup: () => void;
+    onBackToPractice: () => void;
+  };
 }
 
 /**
@@ -29,21 +32,15 @@ interface Props {
  * ROUND 8 is corrected in place and every figure on this screen - TOTAL, PPR, award counts and the
  * winner - is recomputed from the round history, with no award presentation replayed.
  */
-export default function CountUpResult({
-  state,
-  onChange,
-  onPlayAgain,
-  onBackToSetup,
-  onBackToPractice,
-}: Props) {
+export default function CountUpResult({ state, actions }: Props) {
   const [editTarget, setEditTarget] = useState<EditTarget | null>(null);
   const indexes = playerIndexes(state);
   const result = outcome(state);
 
   const commitEdit = (score: number) => {
-    if (!editTarget) return;
+    if (!editTarget || !actions) return;
     try {
-      onChange(editRoundScore(state, editTarget.player, editTarget.roundIndex, score));
+      actions.onChange(editRoundScore(state, editTarget.player, editTarget.roundIndex, score));
     } finally {
       // The dialog validates 0...180 itself; closing regardless keeps a rejected edit from
       // trapping the player on this screen.
@@ -58,7 +55,7 @@ export default function CountUpResult({
   };
 
   return (
-    <section className="countup-shell countup-result-shell">
+    <section className={actions ? 'countup-shell countup-result-shell' : 'countup-result-embedded'}>
       <div className="countup-result-scroll">
         <header className="countup-result-head">
           <p className="countup-result-eyebrow">PRACTICE / COUNT-UP</p>
@@ -109,14 +106,21 @@ export default function CountUpResult({
                 <ol className="countup-round-list" aria-label={`${state.players[player].name} のラウンド得点`}>
                   {state.players[player].scores.map((score, roundIndex) => (
                     <li key={roundIndex}>
-                      <button
-                        type="button"
-                        onClick={() => openEditor(player, roundIndex)}
-                        aria-label={`${state.players[player].name} ROUND ${roundIndex + 1} の ${score} を修正`}
-                      >
-                        <small>R{roundIndex + 1}</small>
-                        <span>{score}</span>
-                      </button>
+                      {actions ? (
+                        <button
+                          type="button"
+                          onClick={() => openEditor(player, roundIndex)}
+                          aria-label={`${state.players[player].name} ROUND ${roundIndex + 1} の ${score} を修正`}
+                        >
+                          <small>R{roundIndex + 1}</small>
+                          <span>{score}</span>
+                        </button>
+                      ) : (
+                        <span className="countup-round-static">
+                          <small>R{roundIndex + 1}</small>
+                          <span>{score}</span>
+                        </span>
+                      )}
                     </li>
                   ))}
                 </ol>
@@ -125,19 +129,23 @@ export default function CountUpResult({
           })}
         </div>
 
-        <p className="countup-result-hint">ラウンド得点をタップすると修正でき、TOTAL・PPR・アワードを再集計します。</p>
+        {actions && (
+          <>
+            <p className="countup-result-hint">ラウンド得点をタップすると修正でき、TOTAL・PPR・アワードを再集計します。</p>
 
-        <div className="countup-result-actions">
-          <button type="button" className="primary-button" onClick={onPlayAgain}>
-            ➤ SAME SETTINGS でもう一度
-          </button>
-          <button type="button" className="secondary-button" onClick={onBackToSetup}>
-            COUNT-UP 設定へ
-          </button>
-          <button type="button" className="text-button" onClick={onBackToPractice}>
-            PRACTICE へ戻る
-          </button>
-        </div>
+            <div className="countup-result-actions">
+              <button type="button" className="primary-button" onClick={actions.onPlayAgain}>
+                ➤ SAME SETTINGS でもう一度
+              </button>
+              <button type="button" className="secondary-button" onClick={actions.onBackToSetup}>
+                COUNT-UP 設定へ
+              </button>
+              <button type="button" className="text-button" onClick={actions.onBackToPractice}>
+                PRACTICE へ戻る
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       {editTarget && (

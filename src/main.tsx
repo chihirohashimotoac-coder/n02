@@ -11,6 +11,7 @@ import './styles/tower.css';
 import './styles/award.css';
 import './styles/brand.css';
 import './styles/tournament-link.css';
+import './styles/history.css';
 
 void purgeLegacyCache();
 

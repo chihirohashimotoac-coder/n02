@@ -302,6 +302,7 @@ function finishDiscipline(session: PentathlonSession): PentathlonSession {
     results: [p0Result, p1Result],
     outcome,
     starter: session.currentStarter,
+    finalStates: [structuredClone(current.progress[0].state), structuredClone(current.progress[1].state)],
   };
 
   return {

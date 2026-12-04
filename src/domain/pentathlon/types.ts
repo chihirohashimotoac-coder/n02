@@ -137,6 +137,11 @@ export interface PentathlonDisciplineRecord {
   results: [DisciplineResult, DisciplineResult | null];
   outcome: CompareOutcome | null;
   starter: PlayerIndex;
+  /**
+   * Each player's engine state as the discipline ended, kept so 試合履歴 can show its round-by-round
+   * record. Optional: records written before it existed simply have no round history to show.
+   */
+  finalStates?: [unknown, unknown];
 }
 
 /**
