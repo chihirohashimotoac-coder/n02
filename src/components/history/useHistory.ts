@@ -27,19 +27,24 @@ export function useHistorySummaries(): Loaded<HistorySummary[]> {
 }
 
 /**
- * One full game, read only when it is opened. `null` once it is gone (deleted). The caller keys its
- * component on `id`, so a different game always starts from 'loading'.
+ * One full game, read only when it is opened. `null` once it is gone (deleted, here or by 一括削除 in
+ * the list beside it). The caller keys its component on `id`, so a different game always starts from
+ * 'loading'.
  */
 export function useHistoryRecord(id: string): Loaded<HistoryRecord | null> {
   const [state, setState] = useState<Loaded<HistoryRecord | null>>({ status: 'loading' });
   useEffect(() => {
     let active = true;
-    getRecord(id).then(
-      (value) => active && setState({ status: 'ready', value }),
-      () => active && setState({ status: 'error', message: READ_ERROR }),
-    );
+    const load = () =>
+      getRecord(id).then(
+        (value) => active && setState({ status: 'ready', value }),
+        () => active && setState({ status: 'error', message: READ_ERROR }),
+      );
+    void load();
+    const off = onHistoryChange(() => void load());
     return () => {
       active = false;
+      off();
     };
   }, [id]);
   return state;

@@ -10,7 +10,11 @@ interface Props {
   onCancel: () => void;
 }
 
-/** 試合履歴の削除の確認. Escape and キャンセル leave everything as it was. */
+/**
+ * 試合履歴の削除の確認. Escape and キャンセル leave everything as it was. Focus opens on キャンセル and a
+ * held key never presses a button (guardKeys), so the Enter that opened it cannot also confirm it.
+ * Once deleting has started the dialog stays until it is done.
+ */
 export default function ConfirmDeleteDialog({ title, note, confirmLabel, onConfirm, onCancel }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -29,7 +33,10 @@ export default function ConfirmDeleteDialog({ title, note, confirmLabel, onConfi
       label={title}
       backdropClassName="n01-modal-backdrop"
       cardClassName="n01-modal-card menu-list history-delete-dialog"
-      onClose={onCancel}
+      onClose={() => {
+        if (!busy) onCancel();
+      }}
+      guardKeys
     >
       <h2>{title}</h2>
       <p className="history-dialog-note">{note}</p>
@@ -41,7 +48,7 @@ export default function ConfirmDeleteDialog({ title, note, confirmLabel, onConfi
       <button type="button" className="history-danger" data-confirm="delete" onClick={confirm} disabled={busy}>
         {confirmLabel}
       </button>
-      <button type="button" data-confirm="cancel" onClick={onCancel}>
+      <button type="button" data-confirm="cancel" onClick={onCancel} disabled={busy} autoFocus>
         キャンセル
       </button>
     </DialogShell>

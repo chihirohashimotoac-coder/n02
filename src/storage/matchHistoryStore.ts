@@ -164,7 +164,8 @@ export async function retractMatch(id: string): Promise<void> {
     await done(tx);
     notifyChange();
   } catch {
-    // Nothing was recorded that could now be wrong beyond this one entry; it stays until deleted.
+    // The game is back in play but its entry stayed; say so - the player can delete it by hand.
+    reportFailure('試合履歴から取り消せませんでした。続きを終えるまでは、一覧の該当する試合を削除してください。');
   }
 }
 
@@ -220,12 +221,9 @@ export async function migrateLegacyHistory(): Promise<void> {
       await finished;
       return;
     }
-    let raw: unknown = [];
-    try {
-      raw = JSON.parse(localStorage.getItem(COUNT_UP_HISTORY_KEY) ?? '[]');
-    } catch {
-      raw = [];
-    }
+    // A read or parse failure throws to the catch below: the marker is not written, so the next
+    // start tries again instead of recording the migration as done with nothing in it.
+    const raw: unknown = JSON.parse(localStorage.getItem(COUNT_UP_HISTORY_KEY) ?? '[]');
     let added = 0;
     for (const entry of Array.isArray(raw) ? raw : []) {
       const record = migrateCountUpEntry(entry);

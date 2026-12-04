@@ -176,6 +176,8 @@ test.describe('試合履歴', () => {
     await cards(page).first().click();
     await page.getByRole('button', { name: 'この試合履歴を削除' }).click();
     await expect(page.getByRole('dialog', { name: 'この試合履歴を削除しますか？' })).toBeVisible();
+    // It opens on the safe choice: the key that opened it cannot also confirm it.
+    await expect(page.locator('.history-delete-dialog [data-confirm="cancel"]')).toBeFocused();
     await confirmDialog(page, 'cancel');
     await expect(page.getByRole('heading', { name: '試合履歴 詳細' })).toBeVisible();
     await page.getByRole('button', { name: 'この試合履歴を削除' }).click();

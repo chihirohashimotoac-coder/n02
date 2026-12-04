@@ -75,7 +75,11 @@ function HistoryCard({
 function PlayerName({ item, index }: { item: HistorySummary; index: number }) {
   return (
     <span className={`history-card-player${item.winner === index ? ' winner' : ''}`}>
-      <b>{item.players[index]}</b>
+      {/* The crown, not only the colour, marks the winner (the card's label says it in words). */}
+      <b>
+        {item.winner === index && <span aria-hidden="true">♛ </span>}
+        {item.players[index]}
+      </b>
       {item.figures[index] !== undefined && <small>({item.figures[index]})</small>}
     </span>
   );

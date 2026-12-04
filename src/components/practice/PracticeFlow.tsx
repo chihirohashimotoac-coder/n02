@@ -49,7 +49,7 @@ import {
   type TowerHistoryEntry,
 } from '../../storage/towerStorage';
 import type { ThemeName } from '../../storage/matchStorage';
-import { buildCountUpRecord, buildTowerRecord, newHistoryId } from '../../domain/matchHistory';
+import { buildCountUpRecord, buildTowerRecord, countUpHistoryId, newHistoryId } from '../../domain/matchHistory';
 import { recordMatch, retractMatch } from '../../storage/matchHistoryStore';
 
 interface Props {
@@ -135,13 +135,12 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
   const awardId = useRef(0);
   /** Date of the history entry this finished game already owns, so edits update it in place. */
   const recordedDate = useRef<string | null>(null);
-  /** 試合履歴 id of the finished COUNT-UP on screen; null until it finishes. */
-  const historyId = useRef<string | null>(null);
 
   const [towerSettings, setTowerSettings] = useState<TowerSettings>(defaultTowerSettings);
   const [tower, setTower] = useState<TowerState | null>(null);
   /** Same idea as `recordedDate`, for the TOWER game that has reached RESULT. */
   const towerRecordedDate = useRef<string | null>(null);
+  /** 試合履歴 id of the TOWER game, from its start: a RESULT rewound and reached again is the same game. */
   const towerHistoryId = useRef<string | null>(null);
 
   const [pendingStart, setPendingStart] = useState<PendingStart | null>(null);
@@ -168,13 +167,12 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
     if (recordedDate.current === null) {
       const date = new Date().toISOString();
       recordedDate.current = date;
-      historyId.current = newHistoryId();
       appendCountUpHistory(buildHistoryEntry(game, date));
     } else {
       updateCountUpHistoryEntry(buildHistoryEntry(game, recordedDate.current));
     }
     // 試合履歴: the same id each time, so a corrected round rewrites this game instead of adding one.
-    if (historyId.current) void recordMatch(buildCountUpRecord(game, historyId.current, recordedDate.current));
+    void recordMatch(buildCountUpRecord(game, countUpHistoryId(recordedDate.current), recordedDate.current));
   }, [game]);
 
   /** Ends the current game and lands on the named screen. Saving it, if wanted, is the caller's. */
@@ -188,6 +186,7 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
   const startTower = useCallback((next: TowerSettings) => {
     setTowerSettings(next);
     towerRecordedDate.current = null;
+    towerHistoryId.current = null;
     setTower(createTowerGame(next));
   }, []);
 
@@ -203,7 +202,7 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
       if (towerRecordedDate.current === null) {
         const date = new Date().toISOString();
         towerRecordedDate.current = date;
-        towerHistoryId.current = newHistoryId();
+        towerHistoryId.current ??= newHistoryId();
         appendTowerHistory(buildTowerHistoryEntry(tower, date));
       } else {
         updateTowerHistoryEntry(buildTowerHistoryEntry(tower, towerRecordedDate.current));
@@ -216,13 +215,13 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
       towerRecordedDate.current = null;
       // Rewound out of RESULT: not a finished game after all, so it leaves 試合履歴 too.
       if (towerHistoryId.current) void retractMatch(towerHistoryId.current);
-      towerHistoryId.current = null;
     }
   }, [tower]);
 
   const leaveTower = useCallback((target: Screen) => {
     setTower(null);
     towerRecordedDate.current = null;
+    towerHistoryId.current = null;
     setScreen(target);
   }, []);
 
@@ -262,6 +261,7 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
       } else if (resume) {
         setTowerSettings(pendingStart.saved.settings);
         towerRecordedDate.current = null;
+        towerHistoryId.current = null;
         setTower(pendingStart.saved);
       } else {
         clearTowerProgress();

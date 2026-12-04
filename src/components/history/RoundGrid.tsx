@@ -12,7 +12,9 @@ export default function RoundGrid({ section }: { section: GridSection }) {
   return (
     <section className="round-grid-block" id={`round-${section.key}`} aria-labelledby={headingId}>
       <div className="round-grid-head">
-        <h3 id={headingId}>{section.title}</h3>
+        <h3 id={headingId} tabIndex={-1}>
+          {section.title}
+        </h3>
         {section.meta.map((meta) => (
           <span key={meta}>{meta}</span>
         ))}

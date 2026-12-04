@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactElement } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import MatchResultCard from '../MatchResultCard';
 import CountUpResult from '../practice/CountUpResult';
 import TowerResult from '../practice/TowerResult';
@@ -28,6 +28,9 @@ interface Props {
 export default function MatchHistoryDetail({ id, onBack }: Props) {
   const loaded = useHistoryRecord(id);
   const [confirming, setConfirming] = useState(false);
+  // The card that opened this is gone from under the keyboard user; start them at the top of it.
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => titleRef.current?.focus({ preventScroll: true }), []);
 
   return (
     <article className="history-detail" aria-labelledby="history-detail-title">
@@ -35,7 +38,9 @@ export default function MatchHistoryDetail({ id, onBack }: Props) {
         <button type="button" className="history-back" onClick={onBack}>
           <span aria-hidden="true">‹</span> 戻る
         </button>
-        <h1 id="history-detail-title">試合履歴 詳細</h1>
+        <h1 id="history-detail-title" ref={titleRef} tabIndex={-1}>
+          試合履歴 詳細
+        </h1>
       </div>
 
       {loaded.status === 'loading' && <p className="history-empty">読み込み中…</p>}
@@ -118,9 +123,12 @@ function DetailBody({ record }: { record: HistoryRecord }) {
                 <button
                   key={view.key}
                   type="button"
-                  onClick={() =>
-                    document.getElementById(`round-${view.key}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-                  }
+                  onClick={() => {
+                    const target = document.getElementById(`round-${view.key}`);
+                    target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    // Reading and Tab carry on from the leg itself, not from this button.
+                    target?.querySelector<HTMLElement>('h3')?.focus({ preventScroll: true });
+                  }}
                 >
                   {view.title}
                 </button>
@@ -134,7 +142,7 @@ function DetailBody({ record }: { record: HistoryRecord }) {
           ) : (
             <section key={view.key} className="round-grid-block" id={`round-${view.key}`}>
               <div className="round-grid-head">
-                <h3>{view.title}</h3>
+                <h3 tabIndex={-1}>{view.title}</h3>
               </div>
               <p className="history-empty">{view.note}</p>
             </section>

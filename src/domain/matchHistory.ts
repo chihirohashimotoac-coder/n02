@@ -69,6 +69,14 @@ export function newHistoryId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/**
+ * A COUNT-UP game's id, from the finish time it is also stored under in COUNT-UP's own history. The
+ * migration derives the same id from that history, so a game in both places is one game, never two.
+ */
+export function countUpHistoryId(finishedAt: string): string {
+  return `countup-${finishedAt}`;
+}
+
 // ---------------------------------------------------------------- record builders
 
 /** 通常01・チェックアウト練習. The undo stack is not part of a result and is dropped. */
@@ -549,5 +557,5 @@ export function migrateCountUpEntry(entry: unknown): HistoryRecord | null {
     },
     players,
   };
-  return buildCountUpRecord(state, `migrated-countup-${record.date}`, record.date);
+  return buildCountUpRecord(state, countUpHistoryId(record.date), record.date);
 }

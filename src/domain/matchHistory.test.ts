@@ -20,7 +20,7 @@ import {
   x01LegVisits,
   x01Sections,
 } from './matchHistory';
-import { applyTurn, createPentathlonSession } from './pentathlon/session';
+import { advanceDiscipline, applyTurn, createPentathlonSession, undoRound } from './pentathlon/session';
 import { applyRoundScore, createCountUpGame } from './practice/countUp';
 
 function settings(patch: Partial<X01Settings> = {}): X01Settings {
@@ -180,6 +180,12 @@ describe('Pentathlon history', () => {
     const [view] = pentathlonSections(saved);
     expect(view.section?.rows.map((row) => row.cells[0]?.sub)).toEqual(['121', '60', '0']);
     expect(view.section?.rows[0].cells[0]?.ton).toBe(true);
+
+    // The undo history never carries a copy of the round data (it would grow the save), yet undoing
+    // a step after the discipline keeps it.
+    const advanced = advanceDiscipline(session);
+    expect(JSON.stringify(advanced.undo)).not.toContain('finalStates');
+    expect(undoRound(advanced).records[0].finalStates).toEqual(session.records[0].finalStates);
 
     // A game saved before round data was kept: the result only, nothing invented.
     const old = { ...saved, records: saved.records.map((r) => ({ ...r, finalStates: undefined })) };
