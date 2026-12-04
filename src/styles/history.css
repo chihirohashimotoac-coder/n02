@@ -1,0 +1,763 @@
+/*
+ * 試合履歴 (match history): the home entry card, the history page (list, and the opened game beside it
+ * on a wide screen) and the ラウンド履歴 grid, which is the in-game score sheet kept as it was played.
+ *
+ * Namespaced `history-*` / `round-grid*` / `rg-*`; nothing here selects a pre-existing class except
+ * to place an embedded result screen. Colours come from the shared theme tokens in app.css
+ * (including the score sheet's own --sheet-* set), so clean / neon / navy all apply.
+ */
+
+/* ---------------------------------------------------------------- list */
+
+.history-panel {
+  padding: clamp(20px, 2.6vw, 32px);
+  min-width: 0;
+}
+.history-panel-home {
+  display: grid;
+  gap: 16px;
+}
+.history-home-count {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1.7;
+}
+.history-home-count strong {
+  color: var(--text);
+  font-family: var(--font-num);
+  font-variant-numeric: var(--numeric);
+  font-stretch: var(--stretch-score);
+  font-size: 34px;
+  font-weight: var(--weight-black);
+  margin-right: 4px;
+  vertical-align: -3px;
+}
+/* The second action on home: a green outline, so 「ゲームを開始」 stays the one filled button. The
+   button classes are repeated so a theme's own button colours (neon's) do not override these. */
+.secondary-button.history-open-list {
+  width: 100%;
+  min-height: 52px;
+  border: 2px solid var(--accent-text);
+  color: var(--accent-text);
+  font-size: 16px;
+}
+.secondary-button.history-open-list:hover {
+  border-color: var(--accent-text);
+  background: var(--brand-soft);
+}
+.history-panel-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-top: 6px;
+}
+.history-panel-heading h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: var(--weight-heavy);
+  font-stretch: var(--stretch-title);
+  letter-spacing: -0.02em;
+}
+.history-panel-heading span {
+  color: var(--text-muted);
+  font-size: 13px;
+  font-variant-numeric: var(--numeric);
+}
+.subtle-button.history-delete-all {
+  width: 100%;
+  margin-top: 18px;
+  color: var(--danger);
+}
+.subtle-button.history-delete-all:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.history-pick {
+  margin: 0;
+  padding: 72px 12px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1.8;
+}
+.history-list {
+  list-style: none;
+  margin: 18px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+/* On a wide home screen the list scrolls inside the sticky column instead of running past the fold. */
+@media (width >= 1024px) {
+  .history-list-pane .history-list {
+    max-height: calc(100vh - 320px);
+    min-height: 240px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+}
+.history-card {
+  position: relative;
+  width: 100%;
+  display: grid;
+  gap: 6px;
+  padding: 12px 34px 12px 14px;
+  text-align: left;
+  color: var(--ink);
+  background: var(--panel-inset);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  font: inherit;
+  transition:
+    border-color 0.15s,
+    background 0.15s;
+}
+.history-card:hover {
+  border-color: var(--accent-text);
+}
+.history-card:focus-visible {
+  outline: var(--focus-ring-strong);
+  /* Inside: the scrolling list clips an outer ring. */
+  outline-offset: -2px;
+}
+.history-card.selected {
+  border: 2px solid var(--accent-text);
+  padding: 11px 33px 11px 13px;
+  background: var(--brand-soft);
+}
+.history-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-variant-numeric: var(--numeric);
+  color: var(--text-muted);
+}
+.history-chip {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  padding: 2px 10px;
+  font-size: 11px;
+  font-weight: var(--weight-bold);
+  color: var(--text);
+  background: var(--surface-soft);
+}
+.history-card-match {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+.history-card-match.solo {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.history-card-player {
+  display: grid;
+  min-width: 0;
+  text-align: center;
+}
+.history-card-match.solo .history-card-player {
+  text-align: left;
+}
+.history-card-player b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+}
+.history-card-player.winner b {
+  color: var(--accent-text);
+}
+[data-theme='neon'] .history-card-player.winner b {
+  color: var(--entry-ink);
+}
+.history-card-player small {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: var(--numeric);
+}
+.history-card-result {
+  font-family: var(--font-num);
+  font-variant-numeric: var(--numeric);
+  font-size: 20px;
+  font-weight: var(--weight-heavy);
+  white-space: nowrap;
+}
+.history-card-conditions {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.history-card-chevron {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+  font-size: 24px;
+  line-height: 1;
+}
+.history-more {
+  width: 100%;
+  margin-top: 10px;
+}
+.history-empty {
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.7;
+  margin: 16px 0 0;
+}
+
+/* ---------------------------------------------------------------- history screen layout */
+
+.history-layout {
+  width: min(1480px, 100% - 32px);
+  margin: 24px auto 56px;
+  display: grid;
+  grid-template-columns: minmax(300px, 400px) minmax(0, 1fr);
+  align-items: start;
+  gap: 22px;
+}
+.history-list-pane {
+  position: sticky;
+  top: 108px;
+  min-width: 0;
+}
+.history-detail-pane {
+  min-width: 0;
+  padding: clamp(16px, 2.4vw, 30px);
+  padding-bottom: max(30px, env(safe-area-inset-bottom, 0px));
+}
+/* Below a laptop width there is no room for both: the list and the opened game take turns. */
+@media (width < 1024px) {
+  .history-layout {
+    grid-template-columns: minmax(0, 1fr);
+    width: min(760px, 100% - 20px);
+    margin-top: 12px;
+  }
+  .history-list-pane {
+    position: static;
+  }
+  .history-layout.has-selection .history-list-pane,
+  .history-layout:not(.has-selection) .history-detail-pane {
+    display: none;
+  }
+}
+/* A phone gives the page its whole width: no card edge, and the round sheet runs edge to edge. */
+@media (width < 600px) {
+  .history-layout {
+    width: 100%;
+    margin: 0 0 32px;
+  }
+  .history-layout > * > .panel,
+  .history-layout > .panel {
+    border-radius: 0;
+    border-inline: 0;
+    box-shadow: none;
+  }
+  .history-panel,
+  .history-detail-pane {
+    padding-inline: 14px;
+  }
+  .history-layout .round-grid-frame {
+    margin-inline: -14px;
+    border-radius: 0;
+    border-inline: 0;
+  }
+}
+
+/* ---------------------------------------------------------------- detail */
+
+.history-detail {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.history-detail-bar {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 12px;
+}
+.history-detail-bar h2 {
+  margin: 0;
+  text-align: center;
+  font-size: 20px;
+  font-weight: var(--weight-heavy);
+  font-stretch: var(--stretch-title);
+  letter-spacing: -0.02em;
+}
+/* Balances the back button so the title stays centred. */
+.history-detail-bar::after {
+  content: '';
+  width: 72px;
+}
+.history-back {
+  width: max-content;
+  min-width: 72px;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  font: inherit;
+  font-size: 15px;
+  font-weight: var(--weight-bold);
+  cursor: pointer;
+  padding: 0;
+}
+.history-back:focus-visible {
+  outline: var(--focus-ring-strong);
+  outline-offset: var(--focus-offset);
+}
+.history-back span {
+  font-size: 26px;
+  line-height: 1;
+}
+.history-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+}
+.history-detail-meta p {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 16px;
+  font-variant-numeric: var(--numeric);
+}
+.history-detail-meta svg {
+  flex: none;
+  color: var(--text-muted);
+}
+.history-complete {
+  margin-left: auto;
+  border: 1px solid var(--accent-text);
+  color: var(--accent-text);
+  border-radius: var(--radius-pill);
+  padding: 4px 12px;
+  font-size: 13px;
+  font-weight: var(--weight-bold);
+}
+.history-scoreboard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: stretch;
+  gap: 10px;
+}
+.history-scoreboard.solo {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+/* A long result (an RTC 「20/21」, a TOWER height) goes under the names so a phone does not overflow. */
+.history-scoreboard.long {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.history-scoreboard.long.solo {
+  grid-template-columns: minmax(0, 1fr);
+}
+.history-scoreboard.long .history-scoreboard-result {
+  grid-row: 2;
+  grid-column: 1 / -1;
+  text-align: center;
+  white-space: normal;
+  font-size: clamp(24px, 7vw, 40px);
+}
+.history-scoreboard-player {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--panel-inset);
+}
+.history-scoreboard-player.winner {
+  border: 2px solid var(--accent-text);
+  background: var(--brand-soft);
+}
+.history-scoreboard-player b {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: clamp(16px, 4.6vw, 24px);
+}
+.history-scoreboard-player small {
+  color: var(--text-muted);
+  font-variant-numeric: var(--numeric);
+  font-size: 14px;
+}
+.history-crown {
+  color: var(--warning);
+  font-size: 18px;
+  line-height: 1;
+}
+.history-scoreboard-result {
+  align-self: center;
+  font-family: var(--font-num);
+  font-variant-numeric: var(--numeric);
+  font-size: clamp(30px, 9vw, 54px);
+  font-weight: var(--weight-black);
+  color: var(--accent-text);
+  white-space: nowrap;
+  padding: 0 4px;
+}
+.history-section {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+/* The board's ring tick (the eyebrow's mark) in front of each part of the page. */
+.history-section-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 0;
+  font-size: 19px;
+  font-weight: var(--weight-heavy);
+  font-stretch: var(--stretch-title);
+}
+.history-section-title::before {
+  content: '';
+  flex: none;
+  width: 14px;
+  height: 4px;
+  border-radius: 1px;
+  background: linear-gradient(90deg, var(--ring-red) 0 50%, var(--ring-green) 50% 100%);
+}
+.history-rounds-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+/* Jumps to a leg - every leg stays on the page; these never hide one. */
+.history-leg-anchors {
+  display: flex;
+  flex-wrap: wrap;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.history-leg-anchors button {
+  min-height: 40px;
+  min-width: 64px;
+  padding: 0 14px;
+  border: 0;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: var(--weight-bold);
+  cursor: pointer;
+}
+.history-leg-anchors button:focus-visible {
+  outline: var(--focus-ring-strong);
+  outline-offset: -3px;
+}
+.history-leg-anchors button:last-child {
+  border-right: 0;
+}
+.history-leg-anchors button:hover {
+  background: var(--brand-soft);
+  color: var(--accent-text);
+}
+.subtle-button.history-delete {
+  justify-self: center;
+  margin-top: 12px;
+  color: var(--danger);
+  min-height: 44px;
+}
+.subtle-button.history-delete:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+/* The game's own result screen, shown in place (no backdrop, no fixed shell). */
+.history-result {
+  min-width: 0;
+}
+.result-embedded {
+  display: grid;
+  justify-items: center;
+}
+.history-result .result-embedded .result-card {
+  max-height: none;
+  box-shadow: none;
+}
+.pent-result-embedded > .pent-play {
+  width: min(640px, 100%);
+  margin: 0 auto;
+}
+.history-result .tower-result {
+  box-shadow: none;
+}
+.countup-result-embedded .countup-result-scroll {
+  width: 100%;
+  padding: 0;
+}
+.countup-round-static {
+  display: grid;
+  justify-items: center;
+}
+
+/* ---------------------------------------------------------------- ラウンド履歴 grid */
+
+/* Legs side by side once there is room, so each sheet keeps a phone's proportions instead of
+   stretching one wide, flat table across the screen. */
+.history-round-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  align-items: start;
+  gap: 28px 20px;
+}
+
+.round-grid-block {
+  scroll-margin-top: 100px;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.round-grid-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 14px;
+}
+.round-grid-head h3 {
+  margin: 0;
+  padding: 3px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-fill);
+  color: var(--on-accent-fill);
+  font-size: 16px;
+}
+.round-grid-head span {
+  color: var(--text-muted);
+  font-size: 14px;
+}
+.round-grid-frame {
+  border: 1px solid var(--sheet-line, var(--line));
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+/* Ruled like the game's sheet: each cell owns only its right and bottom edge. */
+.round-grid {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  text-align: center;
+  background: var(--sheet-bg, var(--surface));
+  font-family: var(--font-num);
+  font-variant-numeric: var(--numeric);
+}
+.round-grid th,
+.round-grid td {
+  border: 0;
+  border-right: 1px solid var(--sheet-line, var(--line));
+  border-bottom: 1px solid var(--sheet-line, var(--line));
+  padding: 0 2px;
+}
+.round-grid tr > :last-child {
+  border-right: 0;
+}
+.round-grid tbody tr:last-child > * {
+  border-bottom: 0;
+}
+/* Player names over their two columns; the bar runs unbroken over the dart column. */
+.round-grid-names > * {
+  height: 44px;
+  background: var(--accent-fill);
+  color: var(--on-accent-fill);
+  font-size: clamp(14px, 3.8vw, 17px);
+  font-weight: var(--weight-heavy);
+}
+.round-grid .round-grid-names > * {
+  border-right-color: transparent;
+}
+.round-grid-names th > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.round-grid-names th.winner > span::before {
+  content: '♛ ';
+}
+.round-grid-cols th {
+  height: 34px;
+  background: var(--sheet-head-bg, var(--surface-soft));
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: var(--weight-heavy);
+  letter-spacing: 0.08em;
+}
+.round-grid td,
+.round-grid tbody th {
+  height: 46px;
+  line-height: 1.45em;
+  font-size: clamp(22px, 6vw, 27px);
+  font-stretch: var(--stretch-score);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+/* The three columns of the game's sheet: the score in ink, the remaining a step back on the alternate
+   fill, and the dart count as a muted scale down the middle on the header fill. */
+.round-grid .rg-score {
+  color: var(--ink);
+  font-weight: var(--weight-bold);
+}
+.round-grid .rg-run {
+  background: var(--history-alt-bg, var(--surface));
+  color: var(--text-muted);
+  font-weight: var(--weight-medium);
+}
+.round-grid col.round-grid-centre-col {
+  width: 15%;
+}
+.round-grid.solo col.round-grid-centre-col {
+  width: 20%;
+}
+.round-grid tbody .round-grid-centre,
+.round-grid-cols .round-grid-centre {
+  background: var(--sheet-head-bg, var(--surface-soft));
+  color: var(--text-muted);
+  font-size: clamp(15px, 4vw, 19px);
+  font-weight: var(--weight-bold);
+}
+@media (width >= 1024px) {
+  .round-grid td,
+  .round-grid tbody th {
+    height: 50px;
+  }
+}
+/* A round of 100+ is circled the way the game's sheet circles it. Sized inside the cell's own line
+   box, so it never moves the number or changes the row height. */
+.rg-ton {
+  display: inline-grid;
+  place-items: center;
+  box-sizing: border-box;
+  min-width: 2.5em;
+  max-width: calc(100% - 2px);
+  height: 1.45em;
+  padding: 0 0.16em;
+  line-height: 1;
+  border: 0.08em solid #c8cbc9;
+  border-radius: 50%;
+  vertical-align: middle;
+}
+/* neon darkens the game's sheet with its own rules rather than the --sheet-* tokens (app.css,
+   [data-theme="neon"] .n01-score-table …); the same values here, so the kept sheet matches it. */
+[data-theme='neon'] .round-grid {
+  background: #101512;
+}
+[data-theme='neon'] .round-grid-cols th,
+[data-theme='neon'] .round-grid tbody .round-grid-centre {
+  background: #17231b;
+}
+[data-theme='neon'] .round-grid .rg-run {
+  background: #0d1410;
+}
+[data-theme='neon'] .round-grid-frame,
+[data-theme='neon'] .round-grid th,
+[data-theme='neon'] .round-grid td {
+  border-color: #26382d;
+}
+[data-theme='neon'] .round-grid .round-grid-names > * {
+  border-right-color: transparent;
+}
+[data-theme='neon'] .rg-ton {
+  border-color: #3f584a;
+}
+[data-theme='navy'] .rg-ton {
+  border-color: #c3c9d6;
+}
+.round-grid .rg-score.bust {
+  color: var(--danger);
+  font-family: var(--font-ui);
+  font-size: clamp(14px, 3.8vw, 16px);
+  font-weight: var(--weight-heavy);
+  letter-spacing: 0.04em;
+}
+.round-grid .rg-run.checkout {
+  color: var(--accent-text);
+  font-weight: var(--weight-black);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+}
+.round-grid-result {
+  margin: 0;
+  font-size: 15px;
+  font-weight: var(--weight-bold);
+  color: var(--accent-text);
+}
+
+/* ---------------------------------------------------------------- dialogs and alerts */
+
+.history-delete-dialog .history-dialog-note {
+  text-align: center;
+  color: var(--text-muted);
+  margin: 0;
+  padding: 0 22px 16px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.history-delete-dialog .history-dialog-note.error {
+  color: var(--danger);
+}
+.n01-modal-card.menu-list > button.history-danger {
+  color: var(--danger);
+  font-weight: var(--weight-bold);
+}
+.history-save-alert {
+  position: fixed;
+  z-index: 120;
+  left: 50%;
+  bottom: max(16px, env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  width: min(520px, 100% - 24px);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--danger);
+  border: 2px solid var(--danger);
+  box-shadow: var(--shadow-overlay);
+}
+.history-save-alert p {
+  margin: 0;
+  flex: 1;
+  font-size: 13px;
+  font-weight: var(--weight-bold);
+  line-height: 1.6;
+}
+.history-save-alert button {
+  flex: none;
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-soft);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}

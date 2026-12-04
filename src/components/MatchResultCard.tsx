@@ -5,11 +5,13 @@ import { shareNodeAsImage } from '../share/shareCard';
 
 interface Props {
   state: X01MatchState;
-  onNewMatch: () => void;
-  onBackToMenu: () => void;
+  /** Both omitted in 試合履歴, which shows this card in place (no backdrop) and read-only. */
+  onNewMatch?: () => void;
+  onBackToMenu?: () => void;
 }
 
 export default function MatchResultCard({ state, onNewMatch, onBackToMenu }: Props) {
+  const embedded = !onNewMatch;
   const cardRef = useRef<HTMLDivElement>(null);
   const winner = state.matchWinner;
   // The same selector as the play screen, so 3DA, LEGS, 100+, 140+, 180 and HIGH OUT here are the
@@ -19,7 +21,10 @@ export default function MatchResultCard({ state, onNewMatch, onBackToMenu }: Pro
     stats.ok ? [String(read(stats.players[0])), String(read(stats.players[1]))] : ['—', '—'];
 
   return (
-    <div className="result-backdrop" role="dialog" aria-modal="true" aria-label="マッチ結果">
+    <div
+      className={embedded ? 'result-embedded' : 'result-backdrop'}
+      {...(embedded ? {} : { role: 'dialog', 'aria-modal': true, 'aria-label': 'マッチ結果' })}
+    >
       <div className="result-card match-summary" ref={cardRef}>
         <div className="result-icon" aria-hidden="true">
           ✓
@@ -84,12 +89,16 @@ export default function MatchResultCard({ state, onNewMatch, onBackToMenu }: Pro
         >
           リザルトカードを共有
         </button>
-        <button type="button" className="primary-button" onClick={onNewMatch}>
-          新しい対戦を始める <kbd>Enter</kbd>
-        </button>
-        <button type="button" className="text-button" onClick={onBackToMenu}>
-          メニューへ戻る
-        </button>
+        {onNewMatch && (
+          <button type="button" className="primary-button" onClick={onNewMatch}>
+            新しい対戦を始める <kbd>Enter</kbd>
+          </button>
+        )}
+        {onBackToMenu && (
+          <button type="button" className="text-button" onClick={onBackToMenu}>
+            メニューへ戻る
+          </button>
+        )}
       </div>
     </div>
   );

@@ -114,7 +114,9 @@ function snapshot(session: PentathlonSession): PentathlonUndoEntry {
     current: structuredClone(session.current),
     currentDisciplineIndex: session.currentDisciplineIndex,
     currentStarter: session.currentStarter,
-    records: structuredClone(session.records),
+    // Without finalStates: a finished discipline's records never change, so undoRound() takes them
+    // from the live session instead of every snapshot carrying another copy into the saved JSON.
+    records: session.records.map(({ finalStates: _, ...record }) => structuredClone(record)),
     status: session.status,
   };
 }
@@ -302,6 +304,7 @@ function finishDiscipline(session: PentathlonSession): PentathlonSession {
     results: [p0Result, p1Result],
     outcome,
     starter: session.currentStarter,
+    finalStates: [structuredClone(current.progress[0].state), structuredClone(current.progress[1].state)],
   };
 
   return {
@@ -415,7 +418,12 @@ export function undoRound(session: PentathlonSession): PentathlonSession {
     current: structuredClone(previous.current),
     currentDisciplineIndex: previous.currentDisciplineIndex,
     currentStarter: previous.currentStarter,
-    records: structuredClone(previous.records),
+    records: previous.records.map((record, index) => {
+      const kept = session.records[index];
+      return kept?.id === record.id && kept.finalStates
+        ? { ...structuredClone(record), finalStates: structuredClone(kept.finalStates) }
+        : structuredClone(record);
+    }),
     status: previous.status,
     undo: session.undo.slice(0, -1),
   };

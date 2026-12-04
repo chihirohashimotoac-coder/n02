@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import TopBar from '../TopBar';
 import AwardOverlay, { type AwardPresentation } from '../common/AwardOverlay';
 import ResumePromptDialog from '../common/ResumePromptDialog';
@@ -41,6 +41,8 @@ import { InvalidVisitError } from '../../domain/x01Core';
 import type { DartHit } from '../../domain/darts';
 import type { PentathlonSession, PlayerIndex } from '../../domain/pentathlon/types';
 import type { ThemeName } from '../../storage/matchStorage';
+import { buildPentathlonRecord, pentathlonHistoryId } from '../../domain/matchHistory';
+import { recordMatch, retractMatch } from '../../storage/matchHistoryStore';
 
 /** The 個別練習 menu key ("preset:discipline") of a session or of the options that start one. */
 function singleGameKey(source: { preset: string; disciplines?: readonly string[] }): string | undefined {
@@ -75,6 +77,26 @@ export default function PentathlonFlow({ theme, onChangeTheme, onExit, variant =
   const [error, setError] = useState<string | null>(null);
   /** 個別練習: a start of the same discipline as the saved session, waiting on the resume prompt. */
   const [pendingStart, setPendingStart] = useState<CreateSessionOptions | null>(null);
+
+  /**
+   * 試合履歴. A full pentathlon is finished once all five disciplines are (status 'completed', which
+   * has no way back); a 個別練習 game once its one discipline is ('between-disciplines'), and its
+   * 完走直前へ戻す takes that back - so the record is withdrawn when the same game returns to play.
+   * The id is the session's own start time, so a result re-opened after a reload is the same game.
+   */
+  const finishedStatus = isSingle ? 'between-disciplines' : 'completed';
+  const lastStatus = useRef<{ id: string; status: PentathlonSession['status'] } | null>(null);
+  useEffect(() => {
+    if (!session) return;
+    const id = pentathlonHistoryId(session);
+    const previous = lastStatus.current;
+    lastStatus.current = { id, status: session.status };
+    if (session.status === finishedStatus) {
+      void recordMatch(buildPentathlonRecord(session, new Date().toISOString()));
+    } else if (previous?.id === id && previous.status === finishedStatus) {
+      void retractMatch(id);
+    }
+  }, [finishedStatus, session]);
 
   const update = useCallback(
     (next: PentathlonSession) => {
@@ -347,18 +369,20 @@ export default function PentathlonFlow({ theme, onChangeTheme, onExit, variant =
       return (
         <SingleGameResult
           session={session}
-          onPlayAgain={() => {
-            if (lastOptions) start(lastOptions);
+          actions={{
+            onPlayAgain: () => {
+              if (lastOptions) start(lastOptions);
+            },
+            onChooseAnother: () => {
+              clear();
+              setSession(null);
+              setSavedSession(null);
+              setError(null);
+            },
+            onUndo: handleUndoRound,
+            canUndo: canUndoRoundSession(session),
+            onExit: handleFinish,
           }}
-          onChooseAnother={() => {
-            clear();
-            setSession(null);
-            setSavedSession(null);
-            setError(null);
-          }}
-          onUndo={handleUndoRound}
-          canUndo={canUndoRoundSession(session)}
-          onExit={handleFinish}
         />
       );
     }

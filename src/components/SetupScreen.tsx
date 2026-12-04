@@ -1,16 +1,10 @@
 import { useMemo, useState } from 'react';
 import TopBar from './TopBar';
 import ThemeSelect from './ThemeSelect';
-import StatsPanel from './StatsPanel';
+import MatchHistoryHomeCard from './history/MatchHistoryHomeCard';
 import TournamentPortalLink from './tournament/TournamentPortalLink';
 import { computeDefaultMaxRounds, type X01MatchState, type X01Settings } from '../domain/x01Engine';
-import {
-  defaultTargetLegs,
-  loadHistory,
-  savedMatchLabel,
-  type HistoryEntry,
-  type ThemeName,
-} from '../storage/matchStorage';
+import { defaultTargetLegs, savedMatchLabel, type ThemeName } from '../storage/matchStorage';
 
 interface Props {
   settings: X01Settings;
@@ -26,6 +20,8 @@ interface Props {
   onStartPentathlonSingle: () => void;
   onStartPractice: () => void;
   hasSavedPentathlon: boolean;
+  /** Opens one finished game from 試合履歴. */
+  onOpenHistory: () => void;
 }
 
 const START_SCORES = [501, 701, 901, 1101];
@@ -51,8 +47,8 @@ export default function SetupScreen({
   onStartPentathlonSingle,
   onStartPractice,
   hasSavedPentathlon,
+  onOpenHistory,
 }: Props) {
-  const [history, setHistory] = useState<HistoryEntry[]>(loadHistory);
   const [error, setError] = useState<string | null>(null);
   // 勝利条件 differs by mode (see defaultTargetLegs), so switching mode restores that mode's own
   // value rather than carrying the other mode's over. A value the user picked here is remembered
@@ -404,7 +400,7 @@ export default function SetupScreen({
         </div>
 
         <div className="stats-col">
-          <StatsPanel history={history} onReset={() => setHistory([])} />
+          <MatchHistoryHomeCard onOpenList={onOpenHistory} />
         </div>
 
         <div className="panel theme-panel">

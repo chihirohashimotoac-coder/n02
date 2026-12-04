@@ -8,6 +8,7 @@
  */
 
 .countup-shell,
+.countup-result-embedded,
 .practice-hub,
 .countup-setup {
   --cu-accent: #d97706;
@@ -21,6 +22,7 @@
 }
 
 [data-theme='neon'] .countup-shell,
+[data-theme='neon'] .countup-result-embedded,
 [data-theme='neon'] .practice-hub,
 [data-theme='neon'] .countup-setup {
   --cu-accent: #ffb020;
@@ -33,6 +35,7 @@
 }
 
 [data-theme='navy'] .countup-shell,
+[data-theme='navy'] .countup-result-embedded,
 [data-theme='navy'] .practice-hub,
 [data-theme='navy'] .countup-setup {
   --cu-accent: #a97b1c;

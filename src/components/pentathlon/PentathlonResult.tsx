@@ -7,7 +7,8 @@ import type { PentathlonSession } from '../../domain/pentathlon/types';
 
 interface Props {
   session: PentathlonSession;
-  onFinish: () => void;
+  /** Omitted in 試合履歴, which shows the result in place and read-only. */
+  onFinish?: () => void;
 }
 
 export default function PentathlonResult({ session, onFinish }: Props) {
@@ -17,7 +18,7 @@ export default function PentathlonResult({ session, onFinish }: Props) {
   const date = new Date(session.startedAt).toLocaleDateString('ja-JP');
 
   return (
-    <div className="pent-game-shell">
+    <div className={onFinish ? 'pent-game-shell' : 'pent-result-embedded'}>
     <div className="pent-play">
       <div className="result-card pent-share-card" ref={cardRef} style={{ width: '100%' }}>
         <div className="pent-share-head">
@@ -101,9 +102,11 @@ export default function PentathlonResult({ session, onFinish }: Props) {
       >
         リザルトカードを共有
       </button>
-      <button type="button" className="primary-button" onClick={onFinish}>
-        メニューへ戻る
-      </button>
+      {onFinish && (
+        <button type="button" className="primary-button" onClick={onFinish}>
+          メニューへ戻る
+        </button>
+      )}
     </div>
     </div>
   );

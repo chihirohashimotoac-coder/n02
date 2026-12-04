@@ -10,13 +10,16 @@ import {
   type TowerState,
 } from '../../domain/practice/tower';
 
+/** Without `actions` (試合履歴) the result panel is shown in place and read-only. */
 interface Props {
   state: TowerState;
-  /** Takes the last dart back and returns to play - the 100F clear is undoable from here too. */
-  onUndo: () => void;
-  onPlayAgain: () => void;
-  onBackToSetup: () => void;
-  onBackToPractice: () => void;
+  actions?: {
+    /** Takes the last dart back and returns to play - the 100F clear is undoable from here too. */
+    onUndo: () => void;
+    onPlayAgain: () => void;
+    onBackToSetup: () => void;
+    onBackToPractice: () => void;
+  };
 }
 
 function statusLabel(result: TowerPlayerResult): string {
@@ -35,21 +38,13 @@ function statusLabel(result: TowerPlayerResult): string {
  * labelled as such: the original's RESULT showed the configuration and the cleared floor, not
  * these.
  */
-export default function TowerResult({
-  state,
-  onUndo,
-  onPlayAgain,
-  onBackToSetup,
-  onBackToPractice,
-}: Props) {
+export default function TowerResult({ state, actions }: Props) {
   const results = playerResults(state);
   const { rules } = state;
   const undoable = canUndoThrow(state);
   const lastThrow = undoTargetThrow(state);
 
-  return (
-    <div className="app-shell">
-      <section className="setup-layout practice-layout">
+  const panel = (
         <div className="panel setup-panel tower-result">
           <div className="section-heading">
             <div>
@@ -118,8 +113,8 @@ export default function TowerResult({
             </p>
           </div>
 
-          {undoable && (
-            <button type="button" className="secondary-button tower-result-undo" onClick={onUndo}>
+          {actions && undoable && (
+            <button type="button" className="secondary-button tower-result-undo" onClick={actions.onUndo}>
               1投戻す
               {lastThrow
                 ? `（${lastThrow.playerName} ${lastThrow.floor}F ${lastThrow.dartNumber}投目）`
@@ -127,17 +122,26 @@ export default function TowerResult({
             </button>
           )}
 
-          <button type="button" className="primary-button countup-start" onClick={onPlayAgain}>
-            ➤ 同じ設定でもう一度
-          </button>
-          <button type="button" className="text-button" onClick={onBackToSetup}>
-            設定を変えて遊ぶ
-          </button>
-          <button type="button" className="text-button" onClick={onBackToPractice}>
-            PRACTICE へ戻る
-          </button>
+          {actions && (
+            <>
+              <button type="button" className="primary-button countup-start" onClick={actions.onPlayAgain}>
+                ➤ 同じ設定でもう一度
+              </button>
+              <button type="button" className="text-button" onClick={actions.onBackToSetup}>
+                設定を変えて遊ぶ
+              </button>
+              <button type="button" className="text-button" onClick={actions.onBackToPractice}>
+                PRACTICE へ戻る
+              </button>
+            </>
+          )}
         </div>
-      </section>
+  );
+
+  if (!actions) return panel;
+  return (
+    <div className="app-shell">
+      <section className="setup-layout practice-layout">{panel}</section>
     </div>
   );
 }

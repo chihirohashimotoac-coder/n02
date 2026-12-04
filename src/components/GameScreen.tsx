@@ -17,6 +17,8 @@ import {
 import { suggestCheckoutRoute, validFinishDartCounts, checkoutRouteLabel } from '../domain/darts';
 import { appendHistory, isUntouchedMatch, removeLatestHistory } from '../storage/matchStorage';
 import MatchResultCard from './MatchResultCard';
+import { buildX01Record } from '../domain/matchHistory';
+import { recordMatch } from '../storage/matchHistoryStore';
 import DialogShell from './common/DialogShell';
 import ExitConfirmDialog from './common/ExitConfirmDialog';
 import { isFieldOwned, isInertKeystroke, isNativeActivation } from './common/keyboardPolicy';
@@ -205,6 +207,14 @@ export default function GameScreen({ state, onChange, onExit }: Props) {
       reason: last.reason,
     });
   }, [state.completed, state.players, state.settings.mode]);
+
+  // 試合履歴: the match is recorded the moment its winner is decided - not per leg, and never for a
+  // match left before that. Re-recording (a re-render, the result re-opened after a reload) rewrites
+  // the same id and keeps the time it was first recorded.
+  useEffect(() => {
+    if (state.matchWinner === null || !state.historyId) return;
+    void recordMatch(buildX01Record(state, state.historyId, new Date().toISOString()));
+  }, [state]);
 
   // COM opponents take their turn automatically - but not while 「ゲームを終了しますか？」 is asking:
   // a COM throw landing behind it could end the leg and stack the leg result on top of it.

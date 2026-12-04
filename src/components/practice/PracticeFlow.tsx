@@ -49,6 +49,8 @@ import {
   type TowerHistoryEntry,
 } from '../../storage/towerStorage';
 import type { ThemeName } from '../../storage/matchStorage';
+import { buildCountUpRecord, buildTowerRecord, countUpHistoryId, newHistoryId } from '../../domain/matchHistory';
+import { recordMatch, retractMatch } from '../../storage/matchHistoryStore';
 
 interface Props {
   theme: ThemeName;
@@ -138,6 +140,8 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
   const [tower, setTower] = useState<TowerState | null>(null);
   /** Same idea as `recordedDate`, for the TOWER game that has reached RESULT. */
   const towerRecordedDate = useRef<string | null>(null);
+  /** 試合履歴 id of the TOWER game, from its start: a RESULT rewound and reached again is the same game. */
+  const towerHistoryId = useRef<string | null>(null);
 
   const [pendingStart, setPendingStart] = useState<PendingStart | null>(null);
 
@@ -167,6 +171,8 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
     } else {
       updateCountUpHistoryEntry(buildHistoryEntry(game, recordedDate.current));
     }
+    // 試合履歴: the same id each time, so a corrected round rewrites this game instead of adding one.
+    void recordMatch(buildCountUpRecord(game, countUpHistoryId(recordedDate.current), recordedDate.current));
   }, [game]);
 
   /** Ends the current game and lands on the named screen. Saving it, if wanted, is the caller's. */
@@ -180,6 +186,7 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
   const startTower = useCallback((next: TowerSettings) => {
     setTowerSettings(next);
     towerRecordedDate.current = null;
+    towerHistoryId.current = null;
     setTower(createTowerGame(next));
   }, []);
 
@@ -195,19 +202,26 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
       if (towerRecordedDate.current === null) {
         const date = new Date().toISOString();
         towerRecordedDate.current = date;
+        towerHistoryId.current ??= newHistoryId();
         appendTowerHistory(buildTowerHistoryEntry(tower, date));
       } else {
         updateTowerHistoryEntry(buildTowerHistoryEntry(tower, towerRecordedDate.current));
       }
+      if (towerHistoryId.current) {
+        void recordMatch(buildTowerRecord(tower, towerHistoryId.current, towerRecordedDate.current));
+      }
     } else if (towerRecordedDate.current !== null) {
       removeTowerHistoryEntry(towerRecordedDate.current);
       towerRecordedDate.current = null;
+      // Rewound out of RESULT: not a finished game after all, so it leaves 試合履歴 too.
+      if (towerHistoryId.current) void retractMatch(towerHistoryId.current);
     }
   }, [tower]);
 
   const leaveTower = useCallback((target: Screen) => {
     setTower(null);
     towerRecordedDate.current = null;
+    towerHistoryId.current = null;
     setScreen(target);
   }, []);
 
@@ -247,6 +261,7 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
       } else if (resume) {
         setTowerSettings(pendingStart.saved.settings);
         towerRecordedDate.current = null;
+        towerHistoryId.current = null;
         setTower(pendingStart.saved);
       } else {
         clearTowerProgress();
@@ -291,10 +306,12 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
       <>
         <CountUpResult
           state={game}
-          onChange={setGame}
-          onPlayAgain={() => startGame(settings)}
-          onBackToSetup={() => leaveGame('countup-setup')}
-          onBackToPractice={() => leaveGame('hub')}
+          actions={{
+            onChange: setGame,
+            onPlayAgain: () => startGame(settings),
+            onBackToSetup: () => leaveGame('countup-setup'),
+            onBackToPractice: () => leaveGame('hub'),
+          }}
         />
         {overlay}
       </>
@@ -322,10 +339,12 @@ export default function PracticeFlow({ theme, onChangeTheme, onExit }: Props) {
     return (
       <TowerResult
         state={tower}
-        onUndo={() => setTower(undoLastThrow(tower))}
-        onPlayAgain={() => startTower(towerSettings)}
-        onBackToSetup={() => leaveTower('tower-setup')}
-        onBackToPractice={() => leaveTower('hub')}
+        actions={{
+          onUndo: () => setTower(undoLastThrow(tower)),
+          onPlayAgain: () => startTower(towerSettings),
+          onBackToSetup: () => leaveTower('tower-setup'),
+          onBackToPractice: () => leaveTower('hub'),
+        }}
       />
     );
   }
