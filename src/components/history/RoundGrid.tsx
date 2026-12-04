@@ -21,6 +21,13 @@ export default function RoundGrid({ section }: { section: GridSection }) {
       </div>
       <div className="round-grid-frame">
         <table className={`round-grid${two ? '' : ' solo'}`}>
+          {/* Each player's pair is a column group (their name heads it), and the dart column's width is
+              set here: with table-layout: fixed only the first row - the names - would decide it. */}
+          <colgroup span={2} />
+          <colgroup>
+            <col className="round-grid-centre-col" />
+          </colgroup>
+          {two && <colgroup span={2} />}
           <thead>
             <tr className="round-grid-names">
               <th colSpan={2} scope="colgroup" className={section.winner === 0 ? 'winner' : undefined}>

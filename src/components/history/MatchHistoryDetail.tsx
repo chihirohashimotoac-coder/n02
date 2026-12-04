@@ -99,7 +99,8 @@ function DetailBody({ record }: { record: HistoryRecord }) {
         <span className="history-complete">✓ 試合完了</span>
       </div>
 
-      <div className={`history-scoreboard${two ? '' : ' solo'}`}>
+      {/* A long result (RTC's 「22 DARTS・8R - 17 / 21」) goes under the players instead of between them. */}
+      <div className={`history-scoreboard${two ? '' : ' solo'}${summary.result.length > 7 ? ' long' : ''}`}>
         <ScoreboardPlayer name={summary.players[0]} figure={summary.figures[0]} winner={summary.winner === 0} />
         <strong className="history-scoreboard-result">{summary.result}</strong>
         {two && <ScoreboardPlayer name={summary.players[1]} figure={summary.figures[1]} winner={summary.winner === 1} />}

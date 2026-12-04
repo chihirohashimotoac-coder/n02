@@ -14,7 +14,7 @@ import { computeTotals } from './pentathlon/session';
 import { getEngine, PRESETS } from './pentathlon/presets';
 import { halfItTargetLabel, HALF_IT_START_SCORE, type HalfItState } from './pentathlon/engines/halfIt';
 import { corkDartValue, type CorkState } from './pentathlon/engines/cork';
-import { rtcTargetLabel, type RtcDoublesState } from './pentathlon/engines/rtcDoubles';
+import { RTC_TARGET_COUNT, rtcTargetLabel, type RtcDoublesState } from './pentathlon/engines/rtcDoubles';
 import type { GolfState } from './pentathlon/engines/golf';
 import type { BaseballState } from './pentathlon/engines/baseball';
 import type { X01SoloState } from './pentathlon/engines/x01Solo';
@@ -462,7 +462,10 @@ function disciplineGrid(record: PentathlonDisciplineRecord, state: unknown): Dis
       const s = state as RtcDoublesState;
       const cells = inRounds(s.history).map((round) => {
         const last = round[round.length - 1];
-        return { main: marks(round.map((dart) => dart.hit)), sub: rtcTargetLabel(last.targetIndex + (last.hit ? 1 : 0)) };
+        const next = last.targetIndex + (last.hit ? 1 : 0);
+        // 「FINISHED」 does not fit a phone's cell; the finished round reads as a checkout does in 01.
+        if (next >= RTC_TARGET_COUNT) return { main: marks(round.map((dart) => dart.hit)), sub: '完了', checkout: true };
+        return { main: marks(round.map((dart) => dart.hit)), sub: rtcTargetLabel(next) };
       });
       return { columns: ['結果', '次'], centre: '', cells, label: dartCount };
     }

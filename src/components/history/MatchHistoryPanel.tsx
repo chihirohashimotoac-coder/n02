@@ -11,10 +11,12 @@ interface Props {
   selectedId?: string | null;
   /** Back to the home screen. */
   onHome: () => void;
+  /** After 一括削除: the game open beside the list is gone too. */
+  onDeletedAll?: () => void;
 }
 
 /** 試合履歴一覧: the history page's list, alone on a phone and beside the opened game on a wide screen. */
-export default function MatchHistoryPanel({ onOpen, selectedId, onHome }: Props) {
+export default function MatchHistoryPanel({ onOpen, selectedId, onHome, onDeletedAll }: Props) {
   const summaries = useHistorySummaries();
   const [confirming, setConfirming] = useState(false);
   const count = summaries.status === 'ready' ? summaries.value.length : 0;
@@ -58,6 +60,9 @@ export default function MatchHistoryPanel({ onOpen, selectedId, onHome }: Props)
           onConfirm={async () => {
             await deleteAllMatches();
             setConfirming(false);
+            onDeletedAll?.();
+            // The button that opened the dialog is gone with the list; keep focus on the page.
+            requestAnimationFrame(() => document.getElementById('history-panel-title')?.focus({ preventScroll: true }));
           }}
           onCancel={() => setConfirming(false)}
         />

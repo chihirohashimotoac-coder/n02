@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import DialogShell from '../common/DialogShell';
 
 interface Props {
@@ -13,7 +14,8 @@ interface Props {
 /**
  * 試合履歴の削除の確認. Escape and キャンセル leave everything as it was. Focus opens on キャンセル and a
  * held key never presses a button (guardKeys), so the Enter that opened it cannot also confirm it.
- * Once deleting has started the dialog stays until it is done.
+ * Once deleting has started the dialog stays until it is done. Rendered on <body>: inside the sticky
+ * list pane it sat under the TopBar, and hid with the pane when the window narrowed.
  */
 export default function ConfirmDeleteDialog({ title, note, confirmLabel, onConfirm, onCancel }: Props) {
   const [busy, setBusy] = useState(false);
@@ -32,7 +34,7 @@ export default function ConfirmDeleteDialog({ title, note, confirmLabel, onConfi
     });
   };
 
-  return (
+  return createPortal(
     <DialogShell
       label={title}
       backdropClassName="n01-modal-backdrop"
@@ -56,6 +58,7 @@ export default function ConfirmDeleteDialog({ title, note, confirmLabel, onConfi
       <button type="button" data-confirm="cancel" onClick={onCancel} disabled={busy} autoFocus>
         キャンセル
       </button>
-    </DialogShell>
+    </DialogShell>,
+    document.body,
   );
 }

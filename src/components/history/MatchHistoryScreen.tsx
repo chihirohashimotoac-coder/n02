@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 import TopBar from '../TopBar';
 import MatchHistoryPanel from './MatchHistoryPanel';
 import MatchHistoryDetail from './MatchHistoryDetail';
@@ -16,13 +16,11 @@ interface Props {
  * list. Which of the two is decided by the width actually available (CSS), not by the device.
  */
 export default function MatchHistoryScreen({ selectedId, onSelect, onHome }: Props) {
-  // Each opened game, and the list on the way back, starts at its own top.
-  const opened = useRef(selectedId);
+  // Each opened game, and the list, starts at its own top. The button that brought the keyboard user
+  // here (履歴一覧 on home, or the detail's 戻る) is gone, so focus goes to the list's heading.
   useEffect(() => {
     window.scrollTo({ top: 0 });
-    // Back from a game: the detail that held focus is gone, so carry it to the list's heading.
-    if (opened.current && !selectedId) document.getElementById('history-panel-title')?.focus({ preventScroll: true });
-    opened.current = selectedId;
+    if (!selectedId) document.getElementById('history-panel-title')?.focus({ preventScroll: true });
   }, [selectedId]);
 
   return (
@@ -30,7 +28,7 @@ export default function MatchHistoryScreen({ selectedId, onSelect, onHome }: Pro
       <TopBar onBrandClick={onHome} />
       <section className={`history-layout${selectedId ? ' has-selection' : ''}`}>
         <div className="history-list-pane">
-          <MatchHistoryPanel selectedId={selectedId} onOpen={onSelect} onHome={onHome} />
+          <MatchHistoryPanel selectedId={selectedId} onOpen={onSelect} onHome={onHome} onDeletedAll={() => onSelect(null)} />
         </div>
         <div className="panel history-detail-pane">
           {selectedId ? (

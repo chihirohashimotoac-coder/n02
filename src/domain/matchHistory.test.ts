@@ -21,6 +21,7 @@ import {
   x01Sections,
 } from './matchHistory';
 import { advanceDiscipline, applyTurn, createPentathlonSession, undoRound } from './pentathlon/session';
+import type { DartHit } from './darts';
 import { applyRoundScore, createCountUpGame } from './practice/countUp';
 
 function settings(patch: Partial<X01Settings> = {}): X01Settings {
@@ -193,6 +194,28 @@ describe('Pentathlon history', () => {
     // A game saved before round data was kept: the result only, nothing invented.
     const old = { ...saved, records: saved.records.map((r) => ({ ...r, finalStates: undefined })) };
     expect(pentathlonSections(old)[0]).toMatchObject({ section: null, note: expect.stringContaining('結果のみ') });
+  });
+
+  it('marks the round that finishes Round-the-Clock as done, not with a word too long for a phone', () => {
+    let session = createPentathlonSession({
+      preset: 'n01',
+      playerCount: 1,
+      names: ['A', 'B'],
+      starterMode: 'alternate',
+      initialStarter: 0,
+      mode: 'single',
+      disciplines: ['rtc-doubles'],
+    });
+    const targets: DartHit[] = [
+      ...Array.from({ length: 20 }, (_, i): DartHit => ({ kind: 'number', value: i + 1, ring: 'double' })),
+      { kind: 'bull', ring: 'inner' },
+    ];
+    for (let i = 0; i < targets.length; i += 3) session = applyTurn(session, targets.slice(i, i + 3));
+    expect(session.status).toBe('between-disciplines');
+
+    const rows = pentathlonSections(session)[0].section?.rows ?? [];
+    expect(rows.at(-2)?.cells[0]?.sub).toBe('D19');
+    expect(rows.at(-1)?.cells[0]).toMatchObject({ sub: '完了', checkout: true });
   });
 });
 

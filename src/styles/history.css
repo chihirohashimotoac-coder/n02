@@ -120,7 +120,8 @@
 }
 .history-card:focus-visible {
   outline: var(--focus-ring-strong);
-  outline-offset: var(--focus-offset);
+  /* Inside: the scrolling list clips an outer ring. */
+  outline-offset: -2px;
 }
 .history-card.selected {
   border: 2px solid var(--accent-text);
@@ -171,6 +172,9 @@
 }
 .history-card-player.winner b {
   color: var(--accent-text);
+}
+[data-theme='neon'] .history-card-player.winner b {
+  color: var(--entry-ink);
 }
 .history-card-player small {
   color: var(--text-muted);
@@ -309,6 +313,10 @@
   cursor: pointer;
   padding: 0;
 }
+.history-back:focus-visible {
+  outline: var(--focus-ring-strong);
+  outline-offset: var(--focus-offset);
+}
 .history-back span {
   font-size: 26px;
   line-height: 1;
@@ -348,6 +356,20 @@
 }
 .history-scoreboard.solo {
   grid-template-columns: minmax(0, 1fr) auto;
+}
+/* A long result (an RTC 「20/21」, a TOWER height) goes under the names so a phone does not overflow. */
+.history-scoreboard.long {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.history-scoreboard.long.solo {
+  grid-template-columns: minmax(0, 1fr);
+}
+.history-scoreboard.long .history-scoreboard-result {
+  grid-row: 2;
+  grid-column: 1 / -1;
+  text-align: center;
+  white-space: normal;
+  font-size: clamp(24px, 7vw, 40px);
 }
 .history-scoreboard-player {
   display: grid;
@@ -442,6 +464,10 @@
   font-weight: var(--weight-bold);
   cursor: pointer;
 }
+.history-leg-anchors button:focus-visible {
+  outline: var(--focus-ring-strong);
+  outline-offset: -3px;
+}
 .history-leg-anchors button:last-child {
   border-right: 0;
 }
@@ -468,7 +494,7 @@
   display: grid;
   justify-items: center;
 }
-.result-embedded .result-card {
+.history-result .result-embedded .result-card {
   max-height: none;
   box-shadow: none;
 }
@@ -601,16 +627,18 @@
   color: var(--text-muted);
   font-weight: var(--weight-medium);
 }
+.round-grid col.round-grid-centre-col {
+  width: 15%;
+}
+.round-grid.solo col.round-grid-centre-col {
+  width: 20%;
+}
 .round-grid tbody .round-grid-centre,
 .round-grid-cols .round-grid-centre {
-  width: 15%;
   background: var(--sheet-head-bg, var(--surface-soft));
   color: var(--text-muted);
   font-size: clamp(15px, 4vw, 19px);
   font-weight: var(--weight-bold);
-}
-.round-grid.solo .round-grid-centre {
-  width: 20%;
 }
 @media (width >= 1024px) {
   .round-grid td,
