@@ -20,6 +20,15 @@ AI支援を活用して開発された独立したダーツ練習アプリです
 | ペンタスロン | 5種目の総合競技。JDA / n01・i-Pentathlon の2ルールセット、1人／2人プレイ対応 |
 | PRACTICE | 練習メニューのハブ。COUNT-UP（8ラウンド・1人／2人・アワード判定）をプレイ可能。CRICKET COUNT-UP / EAGLE'S EYE は COMING SOON |
 
+### 試合履歴
+
+トップ画面の「試合履歴」に、最後まで終えたゲームが新しい順に端末内へ自動で記録されます
+（通常01・チェックアウト練習・ペンタスロン・ペンタスロン個別練習・COUNT-UP・TOWER）。
+カードを開くと、結果画面（閲覧専用・共有は可）と、Leg・種目ごとのラウンド表（スコア・残り）を
+縦に並べて表示します。途中で終了したゲーム・勝敗の決まらないチェックアウト練習（Legを継続）は
+記録しません。記録は個別・一括で削除でき（確認あり）、アプリ側の件数上限・自動削除はありません。
+大会・リーグ機能（`tournament-poc/`）とは独立しています。
+
 ペンタスロンで採用した各種目のルールと、その出典・未確定事項は
 [`docs/pentathlon-rules.md`](docs/pentathlon-rules.md) に記載しています。
 
@@ -52,7 +61,9 @@ src/
     practice/
       countUp.ts       COUNT-UP（8ラウンド集計・PPR・アワード判定）。既存01とは完全に独立
   components/        画面
-  storage/           LocalStorage（既存キーと後方互換）
+    matchHistory.ts    試合履歴の記録形式・一覧の要約・ラウンド表の組み立て・旧COUNT-UP履歴の移行
+  components/history/ 試合履歴の一覧・詳細・ラウンド表・削除確認
+  storage/           LocalStorage（既存キーと後方互換）・試合履歴（IndexedDB）
   share/             リザルト画像生成
 web/                 Viteのエントリ（index.html・public）
 ```
@@ -66,7 +77,22 @@ GitHub Pagesがリポジトリ直下を配信するため、`npm run build` で�
 | キー | 用途 |
 | --- | --- |
 | `n02-current-v1` | 進行中の01／チェックアウト対戦 |
-| `n02-history-v1` | 直近の成績履歴 |
+| `n02-history-v1` | Legごとの成績記録（引き続き書き込むが、画面には表示しない。旧「直近の成績」） |
 | `n02-theme-v1` | テーマ設定 |
 | `n02-pentathlon-v1` | 進行中のペンタスロン（既存キーとは独立） |
 | `n02-practice-countup-history-v1` | COUNT-UPの完走履歴（最新10件・既存キーとは独立） |
+
+### IndexedDB（試合履歴）
+
+データベース `n02-match-history`。外部へは送信しません。
+
+| ストア | 用途 |
+| --- | --- |
+| `summaries` | 一覧に出す要約（日時・モード・条件・選手名・結果）。終了日時の索引つき |
+| `records` | 1試合の全記録（開いたときだけ読む） |
+| `deleted` | 削除した試合のID。再記録・再移行で削除済みの試合を戻さないための印 |
+| `meta` | 移行の済み印（`countup-migration-v1`） |
+
+既存データの移行は、COUNT-UPの完走履歴（`n02-practice-countup-history-v1`）のうち
+日時・人数・8ラウンドの得点がそろったものだけを、元のキーを変えずに一度だけ取り込みます。
+`n02-history-v1` はLeg単位の集計でラウンドの記録を持たないため、移行しません。
