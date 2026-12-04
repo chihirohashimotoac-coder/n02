@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import DialogShell from '../common/DialogShell';
 
 interface Props {
@@ -17,6 +17,10 @@ interface Props {
  */
 export default function ConfirmDeleteDialog({ title, note, confirmLabel, onConfirm, onCancel }: Props) {
   const [busy, setBusy] = useState(false);
+  // Read while rendering, before キャンセル takes focus, so closing returns focus to the button that
+  // opened this rather than dropping it on the page.
+  const opener = useRef<HTMLElement | null>(null);
+  if (opener.current === null) opener.current = document.activeElement as HTMLElement | null;
   const [error, setError] = useState<string | null>(null);
 
   const confirm = () => {
@@ -37,6 +41,7 @@ export default function ConfirmDeleteDialog({ title, note, confirmLabel, onConfi
         if (!busy) onCancel();
       }}
       guardKeys
+      returnFocusTo={opener}
     >
       <h2>{title}</h2>
       <p className="history-dialog-note">{note}</p>

@@ -164,8 +164,9 @@ export async function retractMatch(id: string): Promise<void> {
     await done(tx);
     notifyChange();
   } catch {
-    // The game is back in play but its entry stayed; say so - the player can delete it by hand.
-    reportFailure('試合履歴から取り消せませんでした。続きを終えるまでは、一覧の該当する試合を削除してください。');
+    // The game is back in play but its entry stayed. Not advice to delete it: a deleted id is never
+    // written again, so finishing the game would then go unrecorded.
+    reportFailure('試合履歴から取り消せませんでした。この試合の前の結果が一覧に残っています。続きを終えると、その結果で置き換わります。');
   }
 }
 

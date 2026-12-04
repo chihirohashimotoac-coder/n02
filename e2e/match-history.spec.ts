@@ -180,6 +180,7 @@ test.describe('試合履歴', () => {
     await expect(page.locator('.history-delete-dialog [data-confirm="cancel"]')).toBeFocused();
     await confirmDialog(page, 'cancel');
     await expect(page.getByRole('heading', { name: '試合履歴 詳細' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'この試合履歴を削除' })).toBeFocused();
     await page.getByRole('button', { name: 'この試合履歴を削除' }).click();
     await confirmDialog(page, 'delete');
     await expect(cards(page)).toHaveCount(1);
