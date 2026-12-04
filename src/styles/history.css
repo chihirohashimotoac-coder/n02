@@ -33,15 +33,16 @@
   margin-right: 4px;
   vertical-align: -3px;
 }
-/* The second action on home: a green outline, so 「ゲームを開始」 stays the one filled button. */
-.history-open-list {
+/* The second action on home: a green outline, so 「ゲームを開始」 stays the one filled button. The
+   button classes are repeated so a theme's own button colours (neon's) do not override these. */
+.secondary-button.history-open-list {
   width: 100%;
   min-height: 52px;
   border: 2px solid var(--accent-text);
   color: var(--accent-text);
   font-size: 16px;
 }
-.history-open-list:hover {
+.secondary-button.history-open-list:hover {
   border-color: var(--accent-text);
   background: var(--brand-soft);
 }
@@ -64,12 +65,12 @@
   font-size: 13px;
   font-variant-numeric: var(--numeric);
 }
-.history-delete-all {
+.subtle-button.history-delete-all {
   width: 100%;
   margin-top: 18px;
   color: var(--danger);
 }
-.history-delete-all:hover {
+.subtle-button.history-delete-all:hover {
   border-color: var(--danger);
   color: var(--danger);
 }
@@ -448,13 +449,13 @@
   background: var(--brand-soft);
   color: var(--accent-text);
 }
-.history-delete {
+.subtle-button.history-delete {
   justify-self: center;
   margin-top: 12px;
   color: var(--danger);
   min-height: 44px;
 }
-.history-delete:hover {
+.subtle-button.history-delete:hover {
   border-color: var(--danger);
   color: var(--danger);
 }
@@ -631,6 +632,26 @@
   border: 0.08em solid #c8cbc9;
   border-radius: 50%;
   vertical-align: middle;
+}
+/* neon darkens the game's sheet with its own rules rather than the --sheet-* tokens (app.css,
+   [data-theme="neon"] .n01-score-table …); the same values here, so the kept sheet matches it. */
+[data-theme='neon'] .round-grid {
+  background: #101512;
+}
+[data-theme='neon'] .round-grid-cols th,
+[data-theme='neon'] .round-grid tbody .round-grid-centre {
+  background: #17231b;
+}
+[data-theme='neon'] .round-grid .rg-run {
+  background: #0d1410;
+}
+[data-theme='neon'] .round-grid-frame,
+[data-theme='neon'] .round-grid th,
+[data-theme='neon'] .round-grid td {
+  border-color: #26382d;
+}
+[data-theme='neon'] .round-grid .round-grid-names > * {
+  border-right-color: transparent;
 }
 [data-theme='neon'] .rg-ton {
   border-color: #3f584a;
