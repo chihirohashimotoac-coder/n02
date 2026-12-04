@@ -78,8 +78,11 @@ describe('x01 history', () => {
     const [leg1, leg2, leg3] = x01Sections(twoOne());
     expect(leg1.title).toBe('Leg 1');
     expect(leg1.start).toEqual(['501', '501']);
+    // The centre column counts darts the way the game's sheet does: 3, 6, 9 …
+    expect(leg1.centre).toBe('');
+    expect(leg1.rows.map((row) => row.label)).toEqual(['3', '6', '9']);
     expect(leg1.rows[0]).toEqual({
-      label: '1',
+      label: '3',
       cells: [
         { main: '180', sub: '321', ton: true, checkout: false },
         { main: '60', sub: '441', ton: false, checkout: false },

@@ -43,7 +43,7 @@ function AppScreens() {
    */
   const [pendingStart, setPendingStart] = useState<{ settings: X01Settings; saved: X01MatchState } | null>(null);
   const [hasSavedPentathlon, setHasSavedPentathlon] = useState(() => loadPentathlonSession() !== null);
-  /** The 試合履歴 game open on the 'history' screen. */
+  /** The 試合履歴 game open on the 'history' screen; null shows the list. */
   const [historyId, setHistoryId] = useState<string | null>(null);
 
   // Brings pre-existing finished games into 試合履歴 once; a no-op on every later start.
@@ -106,8 +106,8 @@ function AppScreens() {
     setHasSavedPentathlon(loadPentathlonSession() !== null);
   }, [match]);
 
-  if (screen === 'history' && historyId) {
-    return <MatchHistoryScreen selectedId={historyId} onSelect={setHistoryId} onBack={() => setScreen('setup')} />;
+  if (screen === 'history') {
+    return <MatchHistoryScreen selectedId={historyId} onSelect={setHistoryId} onHome={() => setScreen('setup')} />;
   }
 
   if (screen === 'practice') {
@@ -147,8 +147,8 @@ function AppScreens() {
         onStartPentathlonSingle={() => setScreen('pentathlon-single')}
         onStartPractice={() => setScreen('practice')}
         hasSavedPentathlon={hasSavedPentathlon}
-        onOpenHistory={(id) => {
-          setHistoryId(id);
+        onOpenHistory={() => {
+          setHistoryId(null);
           setScreen('history');
         }}
       />

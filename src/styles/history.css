@@ -1,5 +1,6 @@
 /*
- * 試合履歴 (match history): the home list, the two-pane history screen and the ラウンド履歴 grid.
+ * 試合履歴 (match history): the home entry card, the history page (list, and the opened game beside it
+ * on a wide screen) and the ラウンド履歴 grid, which is the in-game score sheet kept as it was played.
  *
  * Namespaced `history-*` / `round-grid*` / `rg-*`; nothing here selects a pre-existing class except
  * to place an embedded result screen. Colours come from the shared theme tokens in app.css
@@ -13,13 +14,72 @@
   min-width: 0;
 }
 .history-panel-home {
-  position: sticky;
-  top: 114px;
+  display: grid;
+  gap: 16px;
 }
-@media (width <= 1080px) {
-  .history-panel-home {
-    position: static;
-  }
+.history-home-count {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1.7;
+}
+.history-home-count strong {
+  color: var(--text);
+  font-family: var(--font-num);
+  font-variant-numeric: var(--numeric);
+  font-stretch: var(--stretch-score);
+  font-size: 34px;
+  font-weight: var(--weight-black);
+  margin-right: 4px;
+  vertical-align: -3px;
+}
+/* The second action on home: a green outline, so 「ゲームを開始」 stays the one filled button. */
+.history-open-list {
+  width: 100%;
+  min-height: 52px;
+  border: 2px solid var(--accent-text);
+  color: var(--accent-text);
+  font-size: 16px;
+}
+.history-open-list:hover {
+  border-color: var(--accent-text);
+  background: var(--brand-soft);
+}
+.history-panel-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-top: 6px;
+}
+.history-panel-heading h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: var(--weight-heavy);
+  font-stretch: var(--stretch-title);
+  letter-spacing: -0.02em;
+}
+.history-panel-heading span {
+  color: var(--text-muted);
+  font-size: 13px;
+  font-variant-numeric: var(--numeric);
+}
+.history-delete-all {
+  width: 100%;
+  margin-top: 18px;
+  color: var(--danger);
+}
+.history-delete-all:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.history-pick {
+  margin: 0;
+  padding: 72px 12px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1.8;
 }
 .history-list {
   list-style: none;
@@ -29,9 +89,8 @@
   gap: 10px;
 }
 /* On a wide home screen the list scrolls inside the sticky column instead of running past the fold. */
-@media (width > 1080px) {
-  .history-panel-home .history-list,
-  .history-panel-pane .history-list {
+@media (width >= 1024px) {
+  .history-list-pane .history-list {
     max-height: calc(100vh - 320px);
     min-height: 240px;
     overflow-y: auto;
@@ -168,7 +227,7 @@
   padding: clamp(16px, 2.4vw, 30px);
   padding-bottom: max(30px, env(safe-area-inset-bottom, 0px));
 }
-/* Below a laptop width there is no room for both: the detail takes the screen, 戻る goes to the list. */
+/* Below a laptop width there is no room for both: the list and the opened game take turns. */
 @media (width < 1024px) {
   .history-layout {
     grid-template-columns: minmax(0, 1fr);
@@ -176,7 +235,33 @@
     margin-top: 12px;
   }
   .history-list-pane {
+    position: static;
+  }
+  .history-layout.has-selection .history-list-pane,
+  .history-layout:not(.has-selection) .history-detail-pane {
     display: none;
+  }
+}
+/* A phone gives the page its whole width: no card edge, and the round sheet runs edge to edge. */
+@media (width < 600px) {
+  .history-layout {
+    width: 100%;
+    margin: 0 0 32px;
+  }
+  .history-layout > * > .panel,
+  .history-layout > .panel {
+    border-radius: 0;
+    border-inline: 0;
+    box-shadow: none;
+  }
+  .history-panel,
+  .history-detail-pane {
+    padding-inline: 14px;
+  }
+  .history-layout .round-grid-frame {
+    margin-inline: -14px;
+    border-radius: 0;
+    border-inline: 0;
   }
 }
 
@@ -194,10 +279,12 @@
   border-bottom: 1px solid var(--line);
   padding-bottom: 12px;
 }
-.history-detail-bar h1 {
+.history-detail-bar h2 {
   margin: 0;
   text-align: center;
-  font-size: 22px;
+  font-size: 20px;
+  font-weight: var(--weight-heavy);
+  font-stretch: var(--stretch-title);
   letter-spacing: -0.02em;
 }
 /* Balances the back button so the title stays centred. */
@@ -206,7 +293,8 @@
   width: 72px;
 }
 .history-back {
-  width: 72px;
+  width: max-content;
+  min-width: 72px;
   min-height: 44px;
   display: flex;
   align-items: center;
@@ -307,15 +395,23 @@
   gap: 12px;
   min-width: 0;
 }
+/* The board's ring tick (the eyebrow's mark) in front of each part of the page. */
 .history-section-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   margin: 8px 0 0;
-  font-size: 20px;
+  font-size: 19px;
+  font-weight: var(--weight-heavy);
+  font-stretch: var(--stretch-title);
 }
-.history-section-title span {
-  color: var(--accent-text);
+.history-section-title::before {
+  content: '';
+  flex: none;
+  width: 14px;
+  height: 4px;
+  border-radius: 1px;
+  background: linear-gradient(90deg, var(--ring-red) 0 50%, var(--ring-green) 50% 100%);
 }
 .history-rounds-head {
   display: flex;
@@ -393,6 +489,15 @@
 
 /* ---------------------------------------------------------------- ラウンド履歴 grid */
 
+/* Legs side by side once there is room, so each sheet keeps a phone's proportions instead of
+   stretching one wide, flat table across the screen. */
+.history-round-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  align-items: start;
+  gap: 28px 20px;
+}
+
 .round-grid-block {
   scroll-margin-top: 100px;
   display: grid;
@@ -422,9 +527,11 @@
   border-radius: var(--radius-md);
   overflow: hidden;
 }
+/* Ruled like the game's sheet: each cell owns only its right and bottom edge. */
 .round-grid {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   table-layout: fixed;
   text-align: center;
   background: var(--sheet-bg, var(--surface));
@@ -433,28 +540,27 @@
 }
 .round-grid th,
 .round-grid td {
-  border: 1px solid var(--sheet-line, var(--line));
+  border: 0;
+  border-right: 1px solid var(--sheet-line, var(--line));
+  border-bottom: 1px solid var(--sheet-line, var(--line));
   padding: 0 2px;
-}
-.round-grid tr > :first-child {
-  border-left: 0;
 }
 .round-grid tr > :last-child {
   border-right: 0;
 }
-.round-grid thead tr:first-child > * {
-  border-top: 0;
-}
 .round-grid tbody tr:last-child > * {
   border-bottom: 0;
 }
-/* Player names over their two columns, the leg in the middle. */
-.round-grid-names th {
+/* Player names over their two columns; the bar runs unbroken over the dart column. */
+.round-grid-names > * {
   height: 44px;
   background: var(--accent-fill);
   color: var(--on-accent-fill);
-  font-size: clamp(14px, 3.8vw, 18px);
+  font-size: clamp(14px, 3.8vw, 17px);
   font-weight: var(--weight-heavy);
+}
+.round-grid .round-grid-names > * {
+  border-right-color: transparent;
 }
 .round-grid-names th > span {
   display: block;
@@ -465,64 +571,81 @@
 .round-grid-names th.winner > span::before {
   content: '♛ ';
 }
-.round-grid-names th.round-grid-leg {
-  background: var(--brand-soft);
-  color: var(--accent-text);
-}
 .round-grid-cols th {
   height: 34px;
   background: var(--sheet-head-bg, var(--surface-soft));
   color: var(--text-muted);
   font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: var(--weight-bold);
+  font-size: 12px;
+  font-weight: var(--weight-heavy);
+  letter-spacing: 0.08em;
 }
 .round-grid td,
 .round-grid tbody th {
   height: 46px;
   line-height: 1.45em;
-  font-size: clamp(22px, 6vw, 28px);
-  font-weight: var(--weight-medium);
-  color: var(--ink);
+  font-size: clamp(22px, 6vw, 27px);
+  font-stretch: var(--stretch-score);
   vertical-align: middle;
   white-space: nowrap;
 }
-/* The round number column: narrower and shaded, so the two players' columns read apart. */
-.round-grid .round-grid-centre {
+/* The three columns of the game's sheet: the score in ink, the remaining a step back on the alternate
+   fill, and the dart count as a muted scale down the middle on the header fill. */
+.round-grid .rg-score {
+  color: var(--ink);
+  font-weight: var(--weight-bold);
+}
+.round-grid .rg-run {
+  background: var(--history-alt-bg, var(--surface));
+  color: var(--text-muted);
+  font-weight: var(--weight-medium);
+}
+.round-grid tbody .round-grid-centre,
+.round-grid-cols .round-grid-centre {
   width: 15%;
   background: var(--sheet-head-bg, var(--surface-soft));
   color: var(--text-muted);
+  font-size: clamp(15px, 4vw, 19px);
   font-weight: var(--weight-bold);
 }
 .round-grid.solo .round-grid-centre {
   width: 20%;
 }
-.round-grid-start td {
-  color: var(--text-muted);
+@media (width >= 1024px) {
+  .round-grid td,
+  .round-grid tbody th {
+    height: 50px;
+  }
 }
-/* A round of 100+ is circled. Sized inside the cell's own line box, so it never moves the number
-   or changes the row height. */
+/* A round of 100+ is circled the way the game's sheet circles it. Sized inside the cell's own line
+   box, so it never moves the number or changes the row height. */
 .rg-ton {
   display: inline-grid;
   place-items: center;
   box-sizing: border-box;
-  min-width: 2.3em;
+  min-width: 2.5em;
   max-width: calc(100% - 2px);
-  height: 1.4em;
-  padding: 0 0.14em;
+  height: 1.45em;
+  padding: 0 0.16em;
   line-height: 1;
-  border: 2px solid currentColor;
+  border: 0.08em solid #c8cbc9;
   border-radius: 50%;
   vertical-align: middle;
 }
-.rg-score.bust {
+[data-theme='neon'] .rg-ton {
+  border-color: #3f584a;
+}
+[data-theme='navy'] .rg-ton {
+  border-color: #c3c9d6;
+}
+.round-grid .rg-score.bust {
   color: var(--danger);
   font-family: var(--font-ui);
-  font-size: clamp(14px, 3.8vw, 17px);
+  font-size: clamp(14px, 3.8vw, 16px);
   font-weight: var(--weight-heavy);
   letter-spacing: 0.04em;
 }
-.rg-run.checkout {
+.round-grid .rg-run.checkout {
   color: var(--accent-text);
   font-weight: var(--weight-black);
   text-decoration: underline;

@@ -9,23 +9,25 @@ interface Props {
   onOpen: (id: string) => void;
   /** The game currently open beside the list (two-pane layout), if any. */
   selectedId?: string | null;
-  /** The home screen's panel carries the privacy note and credit the old 直近の成績 panel had. */
-  variant?: 'home' | 'pane';
+  /** Back to the home screen. */
+  onHome: () => void;
 }
 
-/** 試合履歴一覧 - in place of the former 直近の成績 on the home screen, and as the list pane on a wide screen. */
-export default function MatchHistoryPanel({ onOpen, selectedId, variant = 'home' }: Props) {
+/** 試合履歴一覧: the history page's list, alone on a phone and beside the opened game on a wide screen. */
+export default function MatchHistoryPanel({ onOpen, selectedId, onHome }: Props) {
   const summaries = useHistorySummaries();
   const [confirming, setConfirming] = useState(false);
   const count = summaries.status === 'ready' ? summaries.value.length : 0;
 
   return (
-    <aside className={`panel history-panel history-panel-${variant}`} aria-labelledby={`history-panel-title-${variant}`}>
-      <div className="section-heading compact">
-        <div>
-          <p className="eyebrow">MATCH HISTORY</p>
-          <h2 id={`history-panel-title-${variant}`}>{variant === 'home' ? '試合履歴' : '試合履歴一覧'}</h2>
-        </div>
+    <aside className="panel history-panel" aria-labelledby="history-panel-title">
+      <button type="button" className="history-back" onClick={onHome}>
+        <span aria-hidden="true">‹</span> ホーム
+      </button>
+      <div className="history-panel-heading">
+        <h1 id="history-panel-title" tabIndex={-1}>
+          試合履歴一覧
+        </h1>
         {summaries.status === 'ready' && <span>全 {count} 件</span>}
       </div>
 
@@ -42,23 +44,11 @@ export default function MatchHistoryPanel({ onOpen, selectedId, variant = 'home'
         <MatchHistoryList items={summaries.value} selectedId={selectedId} onSelect={onOpen} />
       )}
 
-      {variant === 'home' && (
-        <div className="privacy-note">
-          <span aria-hidden="true">✓</span>
-          <p>
-            <strong>データは端末内だけに保存</strong>
-            <br />
-            アカウント登録なしで、オフラインでも利用できます。
-          </p>
-        </div>
-      )}
-
       {count > 0 && (
-        <button type="button" className="subtle-button reset-stats" onClick={() => setConfirming(true)}>
+        <button type="button" className="subtle-button history-delete-all" onClick={() => setConfirming(true)}>
           すべての試合履歴を削除
         </button>
       )}
-      {variant === 'home' && <p className="credit-note">© 2026 Chihiro Hashimoto</p>}
 
       {confirming && (
         <ConfirmDeleteDialog

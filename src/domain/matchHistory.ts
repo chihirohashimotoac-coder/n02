@@ -252,7 +252,7 @@ export interface GridSection {
   players: string[];
   /** Column headings of each player's pair, e.g. ["スコア", "残り"]. */
   columns: [string, string];
-  /** Heading of the centre column. */
+  /** Heading of the centre column; empty where it holds the dart count (3, 6, 9 …), as in the game's sheet. */
   centre: string;
   /** The starting `sub` figure per player (01's 501), shown as a row above round 1. */
   start?: string[];
@@ -264,6 +264,9 @@ export interface GridSection {
 }
 
 /** Puts per-player cell lists side by side, one row per round. */
+/** The centre column of a 3-dart-round sheet: the darts thrown so far, as the in-game sheet shows it. */
+const dartCount = (index: number) => String((index + 1) * 3);
+
 function zipRows(perPlayer: GridCell[][], label: (index: number) => string): GridRow[] {
   const count = Math.max(0, ...perPlayer.map((cells) => cells.length));
   return Array.from({ length: count }, (_, i) => ({ label: label(i), cells: perPlayer.map((cells) => cells[i] ?? null) }));
@@ -317,9 +320,9 @@ export function x01Sections(match: X01MatchState): GridSection[] {
       meta: [`${leg.startScore}`, `先攻：${names[leg.restore.legStarter]}`],
       players: names,
       columns: ['スコア', '残り'],
-      centre: 'R',
+      centre: '',
       start: leg.restore.playerStartScores.map(String),
-      rows: zipRows(perPlayer, (i) => String(i + 1)),
+      rows: zipRows(perPlayer, dartCount),
       result,
       winner: leg.winner,
     };
@@ -343,8 +346,8 @@ export function countUpSection(state: CountUpState): GridSection {
     meta: [`${COUNT_UP_ROUNDS}ラウンド`, bullModeLabel(state.settings.bullMode)],
     players: indexes.map((i) => state.players[i].name),
     columns: ['スコア', '合計'],
-    centre: 'R',
-    rows: zipRows(perPlayer, (i) => String(i + 1)),
+    centre: '',
+    rows: zipRows(perPlayer, dartCount),
     result:
       result?.kind === 'winner'
         ? `${state.players[result.player].name} の勝ち`
@@ -381,8 +384,9 @@ export function towerSection(state: TowerState): GridSection {
     meta: [`START ${state.rules.startFloor}F`, `LIFE ${state.rules.startLife}`],
     players: state.players.map((p) => p.name),
     columns: ['結果', '突破'],
-    centre: 'T',
-    rows: zipRows(perPlayer, (i) => String(i + 1)),
+    centre: '',
+    // A turn's length is a rule here, not always 3.
+    rows: zipRows(perPlayer, (i) => String((i + 1) * state.rules.dartsPerTurn)),
     result: playerResults(state)
       .map((r) => `${r.name}：CLEAR FLOOR ${r.clearFloor}F`)
       .join('／'),
@@ -428,7 +432,7 @@ function disciplineGrid(record: PentathlonDisciplineRecord, state: unknown): Dis
         remaining = after;
         return visitCell({ ...visit, after });
       });
-      return { columns: ['スコア', '残り'], centre: 'R', start: String(s.startScore), cells, label: (i) => String(i + 1) };
+      return { columns: ['スコア', '残り'], centre: '', start: String(s.startScore), cells, label: dartCount };
     }
     case 'half-it': {
       const s = state as HalfItState;
@@ -452,7 +456,7 @@ function disciplineGrid(record: PentathlonDisciplineRecord, state: unknown): Dis
     case 'cork': {
       const s = state as CorkState;
       const points = inRounds(s.hits).map((round) => round.reduce((sum, hit) => sum + corkDartValue(hit), 0));
-      return { columns: ['得点', '合計'], centre: 'R', cells: running(points), label: (i) => String(i + 1) };
+      return { columns: ['得点', '合計'], centre: '', cells: running(points), label: dartCount };
     }
     case 'rtc-doubles': {
       const s = state as RtcDoublesState;
@@ -460,7 +464,7 @@ function disciplineGrid(record: PentathlonDisciplineRecord, state: unknown): Dis
         const last = round[round.length - 1];
         return { main: marks(round.map((dart) => dart.hit)), sub: rtcTargetLabel(last.targetIndex + (last.hit ? 1 : 0)) };
       });
-      return { columns: ['結果', '次'], centre: 'R', cells, label: (i) => String(i + 1) };
+      return { columns: ['結果', '次'], centre: '', cells, label: dartCount };
     }
     default:
       return null;

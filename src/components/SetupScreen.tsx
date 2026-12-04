@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import TopBar from './TopBar';
 import ThemeSelect from './ThemeSelect';
-import MatchHistoryPanel from './history/MatchHistoryPanel';
+import MatchHistoryHomeCard from './history/MatchHistoryHomeCard';
 import TournamentPortalLink from './tournament/TournamentPortalLink';
 import { computeDefaultMaxRounds, type X01MatchState, type X01Settings } from '../domain/x01Engine';
 import { defaultTargetLegs, savedMatchLabel, type ThemeName } from '../storage/matchStorage';
@@ -21,7 +21,7 @@ interface Props {
   onStartPractice: () => void;
   hasSavedPentathlon: boolean;
   /** Opens one finished game from 試合履歴. */
-  onOpenHistory: (id: string) => void;
+  onOpenHistory: () => void;
 }
 
 const START_SCORES = [501, 701, 901, 1101];
@@ -400,7 +400,7 @@ export default function SetupScreen({
         </div>
 
         <div className="stats-col">
-          <MatchHistoryPanel onOpen={onOpenHistory} />
+          <MatchHistoryHomeCard onOpenList={onOpenHistory} />
         </div>
 
         <div className="panel theme-panel">

@@ -2,7 +2,7 @@ import type { GridCell, GridSection } from '../../domain/matchHistory';
 
 /**
  * ラウンド履歴 grid: for each player a score column and a running column (remaining / total), with
- * the round number between them - the layout of n01's result sheet. A round of 100 or more that
+ * the dart count (3, 6, 9 …) between them - the in-game score sheet, kept. A round of 100 or more that
  * counted is circled; a bust, a not-yet-thrown cell (blank) and a 0 are each shown differently.
  */
 export default function RoundGrid({ section }: { section: GridSection }) {
@@ -26,9 +26,7 @@ export default function RoundGrid({ section }: { section: GridSection }) {
               <th colSpan={2} scope="colgroup" className={section.winner === 0 ? 'winner' : undefined}>
                 <span>{section.players[0]}</span>
               </th>
-              <th className="round-grid-leg" scope="col">
-                {section.title}
-              </th>
+              <td className="round-grid-centre" />
               {two && (
                 <th colSpan={2} scope="colgroup" className={section.winner === 1 ? 'winner' : undefined}>
                   <span>{section.players[1]}</span>
@@ -39,7 +37,7 @@ export default function RoundGrid({ section }: { section: GridSection }) {
               <th scope="col">{scoreHead}</th>
               <th scope="col">{runHead}</th>
               <th scope="col" className="round-grid-centre">
-                {section.centre}
+                {section.centre || <span className="sr-only">ダーツ数</span>}
               </th>
               {two && (
                 <>

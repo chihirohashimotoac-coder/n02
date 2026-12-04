@@ -38,9 +38,9 @@ export default function MatchHistoryDetail({ id, onBack }: Props) {
         <button type="button" className="history-back" onClick={onBack}>
           <span aria-hidden="true">‹</span> 戻る
         </button>
-        <h1 id="history-detail-title" ref={titleRef} tabIndex={-1}>
+        <h2 id="history-detail-title" ref={titleRef} tabIndex={-1}>
           試合履歴 詳細
-        </h1>
+        </h2>
       </div>
 
       {loaded.status === 'loading' && <p className="history-empty">読み込み中…</p>}
@@ -107,7 +107,7 @@ function DetailBody({ record }: { record: HistoryRecord }) {
 
       <section className="history-section" aria-labelledby="history-result-title">
         <h2 id="history-result-title" className="history-section-title">
-          <span aria-hidden="true">▤</span> リザルト
+          リザルト
         </h2>
         <div className="history-result">{resultScreen(record)}</div>
       </section>
@@ -115,7 +115,7 @@ function DetailBody({ record }: { record: HistoryRecord }) {
       <section className="history-section" aria-labelledby="history-rounds-title">
         <div className="history-rounds-head">
           <h2 id="history-rounds-title" className="history-section-title">
-            <span aria-hidden="true">▥</span> ラウンド履歴
+            ラウンド履歴
           </h2>
           {rounds.length > 1 && (
             <nav className="history-leg-anchors" aria-label="ラウンド履歴の位置へ移動">
@@ -136,18 +136,20 @@ function DetailBody({ record }: { record: HistoryRecord }) {
             </nav>
           )}
         </div>
-        {rounds.map((view) =>
-          view.section ? (
-            <RoundGrid key={view.key} section={view.section} />
-          ) : (
-            <section key={view.key} className="round-grid-block" id={`round-${view.key}`}>
-              <div className="round-grid-head">
-                <h3 tabIndex={-1}>{view.title}</h3>
-              </div>
-              <p className="history-empty">{view.note}</p>
-            </section>
-          ),
-        )}
+        <div className="history-round-list">
+          {rounds.map((view) =>
+            view.section ? (
+              <RoundGrid key={view.key} section={view.section} />
+            ) : (
+              <section key={view.key} className="round-grid-block" id={`round-${view.key}`}>
+                <div className="round-grid-head">
+                  <h3 tabIndex={-1}>{view.title}</h3>
+                </div>
+                <p className="history-empty">{view.note}</p>
+              </section>
+            ),
+          )}
+        </div>
       </section>
     </>
   );
