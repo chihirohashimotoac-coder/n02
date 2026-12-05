@@ -4,7 +4,7 @@
 // 複数のタブで二重に送らない・別のアカウントの保存待ちを送らない／表示しない。
 // 従来の保存（optimisticResults: false）の保証は save-outcome.spec.mjs・batch-limit.spec.mjs で確かめる。
 import { test, expect } from '@playwright/test';
-import { reset, adminCall, loginSession, routeAppsScript, publishedSample, fakeGoogle, googleLogin, waitSaved, ORGANIZER, ADMIN_ENDPOINT } from './helpers.mjs';
+import { reset, adminCall, loginSession, routeAppsScript, publishedSample, fakeGoogle, googleLogin, waitSaved, openTab, ORGANIZER, ADMIN_ENDPOINT } from './helpers.mjs';
 
 const ADMIN_PAGE = '/pages/admin/index.html';
 const SAVES = new Set(['saveMatchResult', 'saveMatchResults']);
@@ -94,6 +94,37 @@ test('押した結果はすぐ「確定（保存中）」で出て、保存を�
   console.log('QUEUE_REFLECT_MS', JSON.stringify(times.map((t) => Math.round(t * 10) / 10)));
   await testInfo.attach('reflect-ms.json', { body: JSON.stringify(times), contentType: 'application/json' });
   expect(times[times.length - 1]).toBeLessThan(1000);
+});
+
+test('保存の応答は変わった試合だけ（差分）で受け取り、画面は全体を読み直したときと同じ。履歴タブは開くときに読み直す', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const replies = [];
+  const seen = await interceptSaves(page, request, async ({ reply, forward }) => {
+    const text = await forward();
+    replies.push(JSON.parse(text));
+    await reply(text);
+  });
+  const { ids, card } = await openGroupD(page, request, sample);
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('2');
+  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  await waitSaved(page);
+  expect(seen[0].payload.matchId).toBe(ids[0]);
+  expect(replies[0].ok).toBe(true);
+  expect(replies[0].data.detail).toBeUndefined();
+  expect(replies[0].data.detailDelta.changed).toBeGreaterThan(0);
+  await expect(card(0).locator('.status')).toHaveText('確定済み');
+  await expect(card(0).locator('.match-editor__winner')).toContainText('勝者: ');
+  // 画面の順位表などは、読み直した内容と同じ（差分を当てた表示）
+  const shown = await page.locator('.match-editor').allInnerTexts();
+  const reloaded = page.waitForResponse((r) => r.url().startsWith(ADMIN_ENDPOINT) && (r.request().postData() || '').includes('"eventDetail"'));
+  await page.getByRole('button', { name: '最新に更新' }).click();
+  await reloaded;
+  await expect.poll(() => page.locator('.match-editor').allInnerTexts()).toEqual(shown);
+  // 履歴タブ: 差分の応答には履歴がないので、開いたときに読み直して最新の保存が出る
+  await openTab(page, '履歴');
+  await expect(page.locator('.history li').first()).toContainText(`match.result Match ${ids[0]}`);
 });
 
 test('通信が切れている間は端末に残し、ページを読み込み直しても残る。つながったら同じ requestId で送る', async ({ page, context, request }) => {

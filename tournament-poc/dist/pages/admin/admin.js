@@ -422,6 +422,8 @@
   function createFetchRunner(win, endpoint, getAuth) {
     return function (request, ok, fail) {
       var body = { action: request.action, payload: request.payload, requestId: request.requestId, auth: getAuth() };
+      // 試合結果の保存: 手元の表示の版（viewToken）を送ると、サーバーは変わった試合だけを返す（detailDelta）
+      if (request.respond) body.respond = request.respond;
       var settled = false;
       var ctrl = typeof win.AbortController === 'function' ? new win.AbortController() : null;
       var timer = null;
@@ -1231,6 +1233,9 @@
         return Promise.resolve();
       }
       var epoch = ++mutationEpoch;
+      // 送った大会・人の画面を表示中なら、応答は変わった試合だけでよい（違っていればサーバーが全体を返す）
+      if (state.detail && state.detail.viewToken && state.detail.event.id === head.eventId && actorKey() === head.actor) request.respond = { delta: state.detail.viewToken };
+      else delete request.respond;
       return queueApi.send(request, uncertain).then(
         function (data) {
           mutationEpoch++;
@@ -1253,6 +1258,12 @@
       if (!here) return;
       if (data && data.detail) {
         setDetail(data.detail);
+        render();
+        return;
+      }
+      var expanded = data && data.detailDelta ? global.TPAdminIO.expandDetailDelta(state.detail, data.detailDelta) : null;
+      if (expanded) {
+        setDetail(expanded);
         render();
         return;
       }
@@ -6916,6 +6927,12 @@
 
     function renderHistory() {
       var d = state.detail;
+      // 差分応答を当てた表示は履歴が古い: 読み直す
+      if (d.historyOmitted && !d.historyRequested && !state.busy) {
+        d.historyRequested = true; // 読み込みに失敗しても繰り返さない（「最新に更新」で読み直せる）
+        loadDetail(d.event.id);
+        return el('p', { className: 'muted', text: '履歴を読み込んでいます…' });
+      }
       var panel = el('section', { className: 'panel' }, [el('h3', { text: '変更履歴（直近 ' + d.history.length + ' 件）' })]);
       if (!d.history.length) panel.appendChild(el('p', { className: 'muted', text: '履歴はありません。' }));
       var list = el('ol', { className: 'history' });

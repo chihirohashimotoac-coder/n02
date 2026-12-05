@@ -211,6 +211,21 @@ if (many > 0) {
   measure(`eventDetail (16 players sample, ${2 * many} events in sheets)`, reps, () => p.call('eventDetail', { eventId: aliceEvents[4] }, { auth: alice }));
 }
 
+// 差分応答（運営画面の保存待ちが送る respond: { delta: viewToken }）。対応していない版は respond を無視して全体を返す。
+// 既存の計測の手順を変えないよう最後に行う（シートには上の大会が入ったまま）
+function measureDelta(label, eventId, n, payloadFor) {
+  let d = p.ok('eventDetail', { eventId }, { auth: alice });
+  const open = (d.stages[0].groups || []).flatMap((g) => g.matches).filter((x) => x.status === 'scheduled');
+  let token = d.viewToken;
+  measure(label, Math.min(n, open.length), (i) => {
+    const res = p.call('saveMatchResult', payloadFor(open[i], i), { auth: alice, request: token ? { respond: { delta: token } } : {} });
+    if (res.ok) token = (res.data.detailDelta && res.data.detailDelta.token) || (res.data.detail && res.data.detail.viewToken);
+    return res;
+  });
+}
+measureDelta('saveMatchResult delta (50 players, public, partitioned)', big, reps, (m, i) => ({ matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: i % 3 }));
+measureDelta('saveMatchResult delta (16 players sample, public)', aliceEvents[8], reps, (m) => ({ matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 }));
+
 const report = { root, note: 'Node.js mock (tests/gas-mock.mjs) timings; NOT Apps Script production latency', node: process.version, results };
 console.log(JSON.stringify(report, null, 2));
 if (out) writeFileSync(out, JSON.stringify(report, null, 2));

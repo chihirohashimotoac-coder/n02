@@ -65,3 +65,14 @@
 ### 2.5 戻し方
 
 `admin/config.js` に `optimisticResults: false` を書くと、従来の保存（押したら応答を待つ）に戻る（Pages の設定ファイルで、配信では上書きされない）。従来の保存の試験（`e2e/save-outcome.spec.mjs`・`e2e/batch-limit.spec.mjs`）はこの設定で実行し、従来の保証を引き続き確かめる。保存待ちの方式の保証は `e2e/queue.spec.mjs` で確かめる。
+
+## 3. 試合結果の保存の差分応答（Phase 3）
+
+- 対象: `saveMatchResult`・`saveMatchResults` だけ。運営画面の保存待ちが `respond: { delta: <手元の表示の viewToken> }` を付けて送ったときだけ使う。
+  - **respond を送らない旧版の運営画面・ほかの操作には、従来どおり大会の内容の全体（`detail`）を返す**（互換のための印。版をまたいだ組み合わせでも動く）。
+- サーバー（`07_api.js` の `runMutation_`・`06_actions.js`）:
+  1. 操作の前に、その大会の運営用の表示から試合ごとの JSON と照合用の値（`viewToken` = 見る人の役割・主催者のメールアドレス・各試合の ID と JSON の md5）を作る。
+  2. 運営画面の viewToken と違えば（別の人の変更がある・手元が古い）、従来どおり全体を返す。
+  3. 同じなら、操作の後の表示で、操作の前と JSON が同じ試合を `{ $same: 試合 ID }` に置き換えて返す（`detailDelta = { base, token, changed, detail }`）。順位表・段階の情報など試合以外はそのまま返す。履歴は返さない（`historyOmitted`）。
+- 運営画面（`admin-io.js` の `expandDetailDelta`）: 手元の viewToken が base と同じときだけ、`$same` を手元の同じ試合で埋め戻す。違う・手元にない試合があれば、全体を読み直す。履歴タブは開いたときに読み直す。
+- 確かめたこと（`tests/detail-delta.test.mjs`）: 総当たり・シングルエリミ（3 位決定戦）・ダブルエリミ・スイス式・ポイントシリーズ・期制リーグ・スタッフ（メールアドレスを伏せる人）で、保存のたびに「差分を当てた表示 = 全体を読み直した表示」（履歴を除く）。手元が古いとき・旧版の要求・形の正しくない respond では全体を返す。

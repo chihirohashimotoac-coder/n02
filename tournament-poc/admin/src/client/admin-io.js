@@ -172,5 +172,57 @@
     return { columns: map, rows: rows, headerFound: headerFound, unknownHeaders: unknown };
   }
 
-  global.TPAdminIO = { csvCell: csvCell, toCsv: toCsv, parseCsv: parseCsv, decodeCsvBytes: decodeCsvBytes, importRows: importRows };
+
+  /* ---------- 試合結果の保存の差分応答（サーバーの compactDetail_ と対） ---------- */
+
+  /** 大会の表示の中の試合の表示か（サーバーの isMatchView_ と同じ判定） */
+  function isMatchView(o) {
+    return !!o && typeof o === 'object' && !Array.isArray(o) && typeof o.id === 'string' && o.id.indexOf('MAT-') === 0 && !!o.p1 && !!o.p2 && typeof o.status === 'string';
+  }
+
+  function isSamePlaceholder(o) {
+    return !!o && typeof o === 'object' && !Array.isArray(o) && typeof o.$same === 'string' && Object.keys(o).length === 1;
+  }
+
+  /** 段階（stages・互換用の groups）の中の試合の表示をたどる（サーバーの eachMatchView_ と同じ順） */
+  function eachMatchView(view, fn) {
+    var walk = function (node) {
+      if (!node || typeof node !== 'object') return;
+      var keys = Array.isArray(node) ? node.map(function (_, i) { return i; }) : Object.keys(node);
+      for (var i = 0; i < keys.length; i++) {
+        var v = node[keys[i]];
+        if (isMatchView(v) || isSamePlaceholder(v)) fn(v, node, keys[i]);
+        else walk(v);
+      }
+    };
+    walk(view.stages);
+    walk(view.groups);
+  }
+
+  /**
+   * 差分応答（detailDelta）を手元の大会の表示に当てた、新しい表示を返す。当てられなければ null（全体を読み直す）。
+   * - 手元の表示の viewToken が delta.base と違う（古い・別の人の変更がある）
+   * - 手元にない試合の印（{ $same }）がある
+   * 履歴は返らないので手元のものを残し、historyOmitted を付ける（履歴タブを開くときに読み直す）
+   */
+  function expandDetailDelta(current, delta) {
+    if (!current || !delta || !delta.detail || typeof delta.base !== 'string' || current.viewToken !== delta.base) return null;
+    var byId = {};
+    eachMatchView(current, function (m) {
+      if (!isSamePlaceholder(m)) byId[m.id] = m;
+    });
+    var detail = delta.detail;
+    var missing = false;
+    eachMatchView(detail, function (m, parent, key) {
+      if (!isSamePlaceholder(m)) return;
+      if (!Object.prototype.hasOwnProperty.call(byId, m.$same)) missing = true;
+      else parent[key] = byId[m.$same];
+    });
+    if (missing) return null;
+    detail.history = current.history || [];
+    detail.historyOmitted = true;
+    return detail;
+  }
+
+  global.TPAdminIO = { csvCell: csvCell, toCsv: toCsv, parseCsv: parseCsv, decodeCsvBytes: decodeCsvBytes, importRows: importRows, expandDetailDelta: expandDetailDelta };
 })(typeof window !== 'undefined' ? window : this);

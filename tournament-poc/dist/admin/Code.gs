@@ -5344,11 +5344,15 @@ function actionEventDetail_(ctx, payload) {
  * - built: { bundle, view } … afterEventChange_ が作った大会の構成要素と運営用の表示（includePrivate = true）
  * - publication: syncPublication_ が作った公開データ（snapshotBudget_ で同じものを作り直さない）
  */
-function eventDetail_(ctx, eventId, reuse) {
+function eventDetail_(ctx, eventId, reuse, opts) {
   var built = reuse && reuse.built && reuse.built.bundle.event.event_id === eventId ? reuse.built : null;
   var bundle = built ? built.bundle : collectEvent_(ctx, eventId);
   var view = built ? built.view : buildEventView_(bundle, true);
   var role = eventRole_(ctx.user, bundle.event, ctx);
+  // 差分応答（runMutation_ の detailDelta）の照合用。伏せる前の試合の表示から作る
+  var index = matchViewIndex_(view, role, bundle.event);
+  view.viewToken = index.token;
+  if (opts) opts.index = index;
   // 主催者の Google アカウントは、本人と管理者にだけ見せる（店舗スタッフ・共同主催者には出さない）
   if (role !== 'owner' && role !== 'admin') delete view.event.ownerEmail;
   view.event.role = role;
@@ -5377,6 +5381,12 @@ function eventDetail_(ctx, eventId, reuse) {
   view.season = seasonDetail_(ctx, bundle, view, role);
   view.snapshotBudget = snapshotBudget_(bundle, reuse && reuse.publication);
   view.publication = publicationStatus_(ctx, eventId);
+  // 差分応答では履歴を返さない（履歴のシートを読まない。運営画面は履歴タブを開くときに読み直す）
+  if (opts && opts.noHistory) {
+    view.historyOmitted = true;
+    return canSeeEmails_(role) ? view : redactActorLabels_(view, emailMasker_(ctx, bundle.event));
+  }
+  delete view.historyOmitted;
   view.history = ctx
     .table('History')
     .rows.filter(function (h) {
@@ -5396,6 +5406,65 @@ function eventDetail_(ctx, eventId, reuse) {
     });
   }
   return view;
+}
+
+/* ---------- 差分応答（試合結果の保存） ---------- */
+
+/** 大会の表示（buildEventView_）の中の試合の表示（matchView）か */
+function isMatchView_(o) {
+  return !!o && typeof o === 'object' && !Array.isArray(o) && typeof o.id === 'string' && o.id.indexOf('MAT-') === 0 && !!o.p1 && !!o.p2 && typeof o.status === 'string';
+}
+
+/** 段階（stages・互換用の groups）の中の試合の表示を順にたどる */
+function eachMatchView_(view, fn) {
+  var walk = function (node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) {
+        if (isMatchView_(node[i])) fn(node[i], node, i);
+        else walk(node[i]);
+      }
+      return;
+    }
+    Object.keys(node).forEach(function (k) {
+      if (isMatchView_(node[k])) fn(node[k], node, k);
+      else walk(node[k]);
+    });
+  };
+  walk(view.stages);
+  walk(view.groups);
+}
+
+/**
+ * 試合の表示の索引: 試合 ID → JSON と、全体の照合用の値（token）。
+ * token には見る人の役割と主催者のメールアドレスも入れる（伏せ方が変わると、運営画面が持つ表示も変わるため）。
+ * 同じ ID が違う内容で 2 か所に出たら ambiguous（差分は使わない）
+ */
+function matchViewIndex_(view, role, event) {
+  var json = {};
+  var parts = [String(role || ''), String((event && event.owner_email) || '')];
+  var ambiguous = false;
+  eachMatchView_(view, function (m) {
+    var s = JSON.stringify(m);
+    if (json[m.id] !== undefined && json[m.id] !== s) ambiguous = true;
+    json[m.id] = s;
+    parts.push(m.id, s);
+  });
+  return { json: json, token: md5Hex_(parts.join('\n')), ambiguous: ambiguous };
+}
+
+/**
+ * 差分応答: 運営画面が持つ表示（base = 保存前の token と同じ）から変わっていない試合を { $same: 試合 ID } に置き換える。
+ * 運営画面は手元の同じ ID の試合で埋め戻す（admin.js の applyDetailDelta）。埋め戻した結果は、全体を読み直した表示と同じになる
+ */
+function compactDetail_(detail, before, after) {
+  if (before.ambiguous || after.ambiguous) return null;
+  var changed = 0;
+  eachMatchView_(detail, function (m, parent, key) {
+    if (before.json[m.id] !== undefined && before.json[m.id] === after.json[m.id]) parent[key] = { $same: m.id };
+    else changed++;
+  });
+  return { base: before.token, token: after.token, changed: changed, detail: detail };
 }
 
 /* ---------- メールアドレスの返却範囲（監査 PR-03） ---------- */
@@ -11550,7 +11619,7 @@ function handleAdminRequest_(request, startedAt) {
       throw appError_('AUTH_REQUIRED', 'Google でログインするか、管理パスワードを入力してください。');
     }
     var payload = request.payload && typeof request.payload === 'object' && !Array.isArray(request.payload) ? request.payload : {};
-    var data = spec.mutating ? runMutation_(user, action, spec, payload, request.requestId, request.auth) : runQuery_(user, spec, payload, shared);
+    var data = spec.mutating ? runMutation_(user, action, spec, payload, request.requestId, request.auth, request.respond) : runQuery_(user, spec, payload, shared);
     return { ok: true, data: data, elapsedMs: Date.now() - startedAt };
   } catch (err) {
     return errorResponse_(err, startedAt);
@@ -11677,7 +11746,19 @@ function readWriteJournal_() {
   }
 }
 
-function runMutation_(user, action, spec, payload, requestId, auth) {
+/**
+ * 差分応答に対応する操作（試合結果の保存）。運営画面が request.respond = { delta: 手元の表示の viewToken } を送ったときだけ、
+ * 応答の大会の内容を detail（全体）でなく detailDelta（変わった試合だけ）で返す。手元の表示が保存前のサーバーの内容と
+ * 違う（別の人の変更がある・token が古い）ときは、従来どおり全体を返す。respond を送らない旧版の運営画面には常に全体
+ */
+var DELTA_ACTIONS_ = { saveMatchResult: true, saveMatchResults: true };
+
+function deltaBase_(respond, action) {
+  if (!DELTA_ACTIONS_[action] || !respond || typeof respond !== 'object') return '';
+  return typeof respond.delta === 'string' && /^[0-9a-f]{32}$/.test(respond.delta) ? respond.delta : '';
+}
+
+function runMutation_(user, action, spec, payload, requestId, auth, respond) {
   if (typeof requestId !== 'string' || !REQUEST_ID_PATTERN_.test(requestId)) {
     throw appError_('BAD_REQUEST', 'requestId がありません。画面を再読み込みしてください。');
   }
@@ -11723,7 +11804,15 @@ function runMutation_(user, action, spec, payload, requestId, auth) {
         }, auth);
         ctx.user = user;
       }
-      if (spec.scope === 'event') authorizeEventPayload_(ctx, payload);
+      var targetEventId = spec.scope === 'event' ? authorizeEventPayload_(ctx, payload) : '';
+      // 差分応答: 保存前の試合の表示を覚えておく（操作は表の行をその場で書き換えるので、先に作る）
+      var base = targetEventId ? deltaBase_(respond, action) : '';
+      var beforeIndex = null;
+      if (base) {
+        var beforeBundle = collectEvent_(ctx, targetEventId);
+        beforeIndex = matchViewIndex_(buildEventView_(beforeBundle, true), eventRole_(ctx.user, beforeBundle.event, ctx), beforeBundle.event);
+        if (beforeIndex.token !== base) beforeIndex = null;
+      }
       // 監査 PR-05: 作成・追加の再送は、キャッシュが消えていても、前の送信で作ったレコードを見つけて保存済みとして返す
       var mark = markKind ? requestMark_(dedupeKey) : '';
       if (mark) {
@@ -11771,7 +11860,14 @@ function runMutation_(user, action, spec, payload, requestId, auth) {
       commitContext_(ctx);
       if (result.eventId) {
         result.publication = publications[result.eventId];
-        result.detail = eventDetail_(ctx, result.eventId, reuse);
+        var delta = null;
+        if (beforeIndex && result.eventId === targetEventId) {
+          var opts = { noHistory: true };
+          var partial = eventDetail_(ctx, result.eventId, reuse, opts);
+          delta = compactDetail_(partial, beforeIndex, opts.index);
+          if (delta) result.detailDelta = delta;
+        }
+        if (!delta) result.detail = eventDetail_(ctx, result.eventId, reuse);
       }
       delete result.forceRepublish;
     }
