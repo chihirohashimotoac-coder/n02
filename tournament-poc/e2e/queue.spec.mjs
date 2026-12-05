@@ -847,6 +847,98 @@ test('権限がない大会の画面でも、自分の保存待ちを取り消�
   await expect(page.getByRole('heading', { name: 'この大会の保存待ち（1 件）' })).toHaveCount(0);
 });
 
+test('別のタブで結果が分からなかった保存待ちを取り消したときも、このタブで読み直せるまでその試合を入力させない', async ({ context, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const unsure = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 4, message: '', createdAt: Date.now(), id: 'peer-unsure-request-0001', matchId: m1.id, rev: m1.rev, state: 'unconfirmed', manual: true, unsure: true, payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1' } };
+  const a = await context.newPage();
+  const b = await context.newPage();
+  for (const p of [a, b]) await routeAppsScript(p, request);
+  const tabA = await openGroupD(a, request, sample);
+  await a.evaluate((e) => localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e)), unsure);
+  const tabB = await openGroupD(b, request, sample, false);
+  await expect(tabB.card(1).getByRole('alert')).toContainText('3-1');
+  await a.reload();
+  await a.getByRole('button', { name: '試合結果', exact: true }).click();
+  await a.getByRole('button', { name: 'グループD', exact: true }).click();
+  await a.getByRole('button', { name: 'すべての状態', exact: true }).click();
+  // タブ B の読み直しは失敗する
+  let failDetail = true;
+  await b.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (failDetail && body.action === 'eventDetail') return route.abort('failed');
+    return route.fallback();
+  });
+  await tabA.card(1).getByRole('alert').getByRole('button', { name: 'この入力を取り消す' }).click();
+  await expect(tabB.card(1).getByRole('alert')).toContainText('保存できたか分からないまま取り消した結果があります', { timeout: 30_000 });
+  await expect(tabB.card(1).locator('input').nth(0)).toBeDisabled();
+  failDetail = false;
+  await b.getByRole('button', { name: '最新に更新' }).click();
+  await expect(tabB.card(1).locator('input').nth(0)).toBeEnabled();
+});
+
+test('送った後に端末へ書けず「保存中」のまま止まった保存待ちは、結果が分からないものとして扱う（入力し直させない）', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const stuck = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 0, message: '', createdAt: Date.now(), id: 'stuck-sending-request-0001', matchId: m1.id, rev: m1.rev, state: 'sending', manual: true, payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1' } };
+  await page.addInitScript((e) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
+  }, stuck);
+  await routeAppsScript(page, request);
+  await interceptSaves(page, request, async ({ pass }) => pass());
+  const { card } = await openGroupD(page, request, sample);
+  const box = card(1).getByRole('alert');
+  await expect(box.getByRole('button', { name: 'この入力を取り消す' })).toBeVisible();
+  await expect(box.getByRole('button', { name: '入力し直す' })).toHaveCount(0);
+});
+
+test('別のタブの保存待ちでその試合を止めている間も、入力しかけた特殊な結果・予定の欄の値を消さない', async ({ context, request }) => {
+  const sample = await publishedSample(request);
+  const a = await context.newPage();
+  const b = await context.newPage();
+  for (const p of [a, b]) {
+    await routeAppsScript(p, request);
+    await interceptSaves(p, request, async ({ reply }) => reply(JSON.stringify({ ok: false, error: { code: 'VALIDATION', message: '入力を確かめてください。' } })));
+  }
+  const tabA = await openGroupD(a, request, sample);
+  const tabB = await openGroupD(b, request, sample, false);
+  const id3 = tabB.ids[3];
+  await tabB.card(3).getByRole('button', { name: '不戦勝・棄権・失格' }).click();
+  await b.locator(`#sp-${id3}-note`).fill('体調不良');
+  await tabB.card(3).getByRole('button', { name: '予定・延期' }).click();
+  await tabB.card(3).getByLabel('ボード').fill('9');
+  await tabA.card(3).locator('input').nth(0).fill('3');
+  await tabA.card(3).locator('input').nth(1).fill('0');
+  await tabA.card(3).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(tabA.card(3).getByRole('alert')).toContainText('入力を確かめてください。');
+  await expect(tabB.card(3).locator('input').nth(0)).toBeDisabled();
+  await tabA.card(3).getByRole('alert').getByRole('button', { name: 'この入力を取り消す' }).click();
+  await expect(tabB.card(3).locator('input').nth(0)).toBeEnabled();
+  await expect(b.locator(`#sp-${id3}-note`)).toHaveValue('体調不良');
+  await expect(tabB.card(3).getByLabel('ボード')).toHaveValue('9');
+});
+
+test('保存待ちの版とサーバーの版が違う（別の人の変更・対戦者の入れ替わり）: カードはサーバーの内容を出し、入力した結果は案内の中だけに出す', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m0 = sample.groups[3].matches[0];
+  expect((await adminCall(request, 'saveMatchResult', { matchId: m0.id, rev: m0.rev, status: 'live', p1Legs: 0, p2Legs: 2 }, sample.auth)).ok).toBe(true);
+  const old = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 1, message: 'ほかの人が先に更新しました。', createdAt: Date.now(), id: 'stale-conflict-request-0001', matchId: m0.id, rev: m0.rev, state: 'conflict', payload: { matchId: m0.id, rev: m0.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '0' } };
+  await page.addInitScript((e) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
+  }, old);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  await expect(card(0).getByRole('alert')).toContainText('3-0・確定');
+  await expect(card(0).locator('input').nth(0)).toHaveValue('0');
+  await expect(card(0).locator('input').nth(1)).toHaveValue('2');
+  await expect(card(0).locator('.status')).toHaveText('進行中（競合）');
+  await expect(card(0).locator('.match-editor__winner')).toHaveCount(0);
+});
+
 test('保存待ちを残したまま大会の一覧へ移る: 知らせて端末に残し、一覧では送らない。大会を開き直すと続きを送る（移った先の画面を前の大会に戻さない）', async ({ page, context, request }) => {
   const sample = await publishedSample(request);
   await routeAppsScript(page, request);

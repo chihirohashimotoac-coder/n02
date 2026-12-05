@@ -251,7 +251,8 @@
   // 大きな本文・処理の重い操作（復元・次期の作成）は長めに待つ
   var LONG_ACTIONS = { restoreEvent: true, confirmNextSeason: true, importPlayers: true };
   // 1 回目の結果が分からないまま送り直したときに、これらの応答が来たら「1 回目で保存済み」の可能性が高い（確認不能として扱う）
-  var AFTER_UNKNOWN_SUSPECT = { CONFLICT: true, ALREADY_FINAL: true, LOCKED: true, PARTIAL_WRITE: true, BUSY: true };
+  // BLOCKED: 画面が送る前に止めた（試合結果の保存待ちがある）。前の送信の結果が分からないときは「確認できない」のまま（同じ requestId）
+  var AFTER_UNKNOWN_SUSPECT = { CONFLICT: true, ALREADY_FINAL: true, LOCKED: true, PARTIAL_WRITE: true, BUSY: true, BLOCKED: true };
 
   function resolveTimeouts(config) {
     var t = (config && config.timeouts) || {};
@@ -544,7 +545,12 @@
       return undefined;
     }
     var timeouts = resolveTimeouts(config);
-    var api = createApi(createFetchRunner(win, config.endpoint, currentAuth), { timeouts: timeouts });
+    var mainRunner = createFetchRunner(win, config.endpoint, currentAuth);
+    // 試合結果を前提にする操作: 自動の送り直し（混雑・通信の失敗）の 1 回ごとにも保存待ちを確かめる
+    var api = createApi(function (request, ok, fail) {
+      if (dependentBlocked(request)) return ok({ ok: false, error: { code: 'BLOCKED', message: '試合結果の保存待ちがあるため、送るのを止めました。保存が終わってから、もう一度操作してください。' } });
+      return mainRunner(request, ok, fail);
+    }, { timeouts: timeouts });
     // ログアウト（サーバー側での無効化）だけは、今の画面のログインを送らない（消したセッションは本文で送る）
     var plainApi = createApi(createFetchRunner(win, config.endpoint, function () {
       return undefined;
@@ -745,6 +751,19 @@
       toast('error', '試合結果が保存されたため、前期の結果との違いを読み直します。確かめてから、もう一度送ってください。');
       loadDetail(state.eventId, true);
       return true;
+    }
+
+    /** 送る直前の確かめ（知らせない）: 試合結果を前提にする操作で、その大会（次期の照合は前期も）に保存待ちがある・表示が保存より古い */
+    function dependentBlocked(request) {
+      if (!RESULT_DEPENDENT[request.action]) return false;
+      var ev = (request.payload && request.payload.eventId) || state.eventId;
+      if (!ev) return false;
+      if (queueFor(ev).length || queueHidden(ev)) return true;
+      if (request.action !== 'reconcileNextSeason') return false;
+      if (!state.detail || state.detail.event.id !== ev) return true;
+      var prev = state.detail.season ? state.detail.season.prevEventId : '';
+      if (prev && (queueFor(prev).length || queueHidden(prev))) return true;
+      return state.detailSavedEpoch !== queueSavedEpoch;
     }
 
     /** 今の画面の内容を読み直す（大会を開いていれば詳細、そうでなければ一覧） */
@@ -1082,7 +1101,9 @@
       if (!queueStore) return list;
       var map = queueByMatch(eventId);
       return list.map(function (m) {
-        return map[m.id] ? overlayMatch(m, map[m.id]) : m;
+        if (!map[m.id]) return m;
+        // サーバーの版が変わった（別の人の変更・前の試合の訂正で対戦者が変わったなど）: サーバーの内容を出し、入力は案内の中だけに出す
+        return map[m.id].rev === m.rev ? overlayMatch(m, map[m.id]) : Object.assign({}, m, { queued: map[m.id] });
       });
     }
 
@@ -1184,10 +1205,15 @@
       return Promise.resolve(true);
     }
     var queueSeq = 0;
-    // 結果が分からないまま取り消した試合 { 試合 ID: 取り消したときの detailVersion }。サーバーの内容を読み直すまで入力させない
+    // 結果が分からないまま取り消した試合 { 試合 ID: 取り消した後の queueSavedEpoch }。取り消した後に始めた読み込みで
+    // サーバーの内容を読み直すまで入力させない（setDetail で外す）
     var unsureHold = {};
     function heldUnsure(matchId) {
-      return unsureHold[matchId] === detailVersion;
+      return unsureHold[matchId] !== undefined;
+    }
+    function holdUnsure(matchId) {
+      queueSavedEpoch++; // 取り消す前に始めた読み込みは使い回さない・保存の後の内容として扱わない
+      unsureHold[matchId] = queueSavedEpoch;
     }
     var queueSavedEpoch = 0; // 保存待ちが保存できるたびに増える（どの大会でも・どのタブでも）
     var queueMine = {}; // このタブで入力した保存待ち { id: true }。保存できたら、どのタブが送ってもこのタブで知らせる
@@ -1471,14 +1497,15 @@
      */
     function queueDiscard(e, keepInput) {
       // 選んだ保存待ちだけを外す（同じ試合に別のタブの保存待ちがあっても、それは送る）
-      var unknown = !!e.unsure || e.state === 'unconfirmed';
+      var unknown = !!e.unsure || e.state === 'unconfirmed' || e.state === 'sending';
+      if (unknown) e.unsure = true; // 別のタブにも結果が分からなかったことを伝える（取り消しの印に残す）
       delete queueMine[e.id];
       // 別のタブに「保存できた」と取り違えさせないよう、外す前に印を付ける
       e.state = 'discarded';
       queueSave(e);
       queueRemove(e);
       // 結果が分からなかった保存待ち: サーバーの内容を読み直せるまで、その試合を入力させない（新しい要求で同じ結果を送らせない）
-      if (unknown) unsureHold[e.matchId] = detailVersion;
+      if (unknown) holdUnsure(e.matchId);
       if (keepInput) {
         var x = e;
         var p = x.payload;
@@ -1528,6 +1555,9 @@
         var here = !!(entry && state.detail && entry.eventId === state.detail.event.id);
         // この大会の試合結果が変わる: 出ていた進出の確認は使わせない（確認した内容と違う進出にしない）
         if (here) invalidateAdvPreview();
+        // 別のタブが、結果の分からなかった保存待ちを取り消した: このタブでも読み直すまでその試合を入力させない
+        var newer = parse(ev.newValue);
+        if (newer && newer.state === 'discarded' && newer.unsure && newer.matchId) holdUnsure(newer.matchId);
         var savedByPeer = false;
         if (!ev.newValue) {
           var gone = parse(ev.oldValue);
@@ -1838,6 +1868,12 @@
     var detailVersion = 0; // 表示中の内容が置き換わるたびに増える
     function setDetail(detail, savedEpoch) {
       detailVersion++;
+      // 結果の分からなかった保存待ちを取り消した後に始めた読み込み: その試合の入力を戻す
+      if (savedEpoch !== undefined) {
+        Object.keys(unsureHold).forEach(function (k) {
+          if (savedEpoch >= unsureHold[k]) delete unsureHold[k];
+        });
+      }
       state.detail = detail;
       state.detailSavedEpoch = savedEpoch === undefined ? queueSavedEpoch : savedEpoch;
       state.detailAt = Date.now();
@@ -4438,10 +4474,11 @@
         msg,
         staleBack ? el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力を戻しました。その後にこの試合の結果が変わっています。今の結果と対戦者を確かめてから保存してください。' }) : null,
         el('div', { className: 'btn-row' }, buttons),
-        !locked ? specialResultEditor(m, sets) : null,
+        // 保存待ちで止めている間は隠すだけ（入力しかけた値を残す。保存待ちが取り消されたら戻る）
+        !locked ? specialResultEditor(m, sets) : queuedLock ? el('div', { hidden: true }, [specialResultEditor(m, sets)]) : null,
         queuedLock && !m.queued ? el('p', { className: 'error small', role: 'alert', text: '保存できたか分からないまま取り消した結果があります。「最新に更新」で最新の内容を読み込んでから入力してください。' }) : null,
         m.queued && !q.problem ? el('p', { className: 'muted small', text: '保存が終わると、この試合をもう一度入力できます（予定も保存の後に変えられます）。' }) : null,
-        queuedLock ? null : scheduleEditor(m),
+        queuedLock ? el('div', { hidden: true }, [scheduleEditor(m)]) : scheduleEditor(m),
       ]);
     }
 
@@ -4452,7 +4489,7 @@
       var label = e.manual && e.state === 'unconfirmed' ? QUEUE_STATE_LABEL.unconfirmed : QUEUE_STATE_LABEL[e.state] || '保存待ち';
       if (!problem) return { label: label, problem: false, body: e.message ? el('p', { className: 'muted small', text: e.message }) : null };
       // 保存できたか分からないもの: 新しい要求で入力し直させない（同じ操作として送り直すか、取り消してサーバーの内容を見る）
-      var actions = e.state === 'unconfirmed' || e.unsure ? [] : [el('button', { className: 'btn btn--small', type: 'button', text: '入力し直す', onClick: function () { queueDiscard(e, true); } })];
+      var actions = e.state === 'unconfirmed' || e.state === 'sending' || e.unsure ? [] : [el('button', { className: 'btn btn--small', type: 'button', text: '入力し直す', onClick: function () { queueDiscard(e, true); } })];
       if (e.state === 'unconfirmed' || e.state === 'retry') actions.unshift(el('button', { className: 'btn btn--small btn--primary', type: 'button', text: '同じ操作としてもう一度送る', onClick: function () { queueResend(e); } }));
       actions.push(el('button', { className: 'btn btn--small btn--ghost', type: 'button', text: 'この入力を取り消す', onClick: function () { queueDiscard(e, false); } }));
       return {
