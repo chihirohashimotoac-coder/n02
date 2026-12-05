@@ -355,6 +355,8 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond) {
         beforeIndex = matchViewIndex_(buildEventView_(beforeBundle, true), eventRole_(ctx.user, beforeBundle.event, ctx), beforeBundle.event);
         if (beforeIndex.token !== base) beforeIndex = null;
       }
+      // 差分応答では履歴を返さないので、履歴は読まずに行を足すだけにする（03_storage.js の flushHistory_）
+      ctx.historyAppendOnly = !!beforeIndex;
       // 監査 PR-05: 作成・追加の再送は、キャッシュが消えていても、前の送信で作ったレコードを見つけて保存済みとして返す
       var mark = markKind ? requestMark_(dedupeKey) : '';
       if (mark) {

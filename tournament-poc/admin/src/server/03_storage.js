@@ -58,7 +58,7 @@ function isOptionalColumn_(col) {
  * v0.8: 読んだ表はメモリ上で変更し（appendRecords_ / updateRecord_ / deleteRecords_）、操作の最後に
  * commitContext_ でまとめて書き込む。途中で検証に失敗した操作は何も書き込まない。
  */
-function readTable_(ss, name) {
+function readTable_(ss, name, mode) {
   var def = SCHEMA[name];
   var sheet = ss.getSheetByName(name);
   if (!sheet) {
@@ -70,10 +70,30 @@ function readTable_(ss, name) {
   if (lastRow < 1 || lastCol < 1) {
     throw appError_('NOT_INITIALIZED', 'シート「' + name + '」に見出しがありません。初期化を実行してください。');
   }
-  var values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
-  var headers = values[0].map(function (h) {
-    return String(h).trim();
-  });
+  // mode（読み込む量を減らす。どちらも書き込みの結果は全部読んだときと同じ）:
+  // - 'append': 見出しだけ（行を足すだけの History。行は読まない）
+  // - 'meta': 公開データ（PublicSnapshots）の中身の列（chunk_NN）を読まない。運営用のコードは中身を読まず、更新では全列を置き換える。
+  //   定義外の列・見出しのない列があるときは、その値を残すために全部読む
+  var values;
+  var headers;
+  var partialWidth = 0;
+  if (mode === 'append' || mode === 'meta') {
+    headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+      return String(h).trim();
+    });
+    if (mode === 'append') values = [headers];
+    else {
+      partialWidth = metaWidth_(def, headers);
+      if (partialWidth) values = partialWidth === lastCol ? sheet.getRange(1, 1, lastRow, lastCol).getValues() : [headers].concat(lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, partialWidth).getValues() : []);
+    }
+  }
+  if (!values) {
+    values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+    headers = values[0].map(function (h) {
+      return String(h).trim();
+    });
+    partialWidth = 0;
+  }
   var index = {};
   headers.forEach(function (h, i) {
     if (h && index[h] === undefined) index[h] = i;
@@ -91,6 +111,8 @@ function readTable_(ss, name) {
   table.width = lastCol;
   table.lastRow = lastRow;
   table.missing = missing;
+  table.appendOnly = mode === 'append';
+  table.partial = partialWidth > 0 && partialWidth < lastCol;
   for (var r = 1; r < values.length; r++) {
     var raw = values[r];
     var key = coerceCell_(raw[index[def.key]], 'text').trim();
@@ -104,6 +126,26 @@ function readTable_(ss, name) {
   }
   reindexTable_(table);
   return table;
+}
+
+/**
+ * 中身の列（chunk_NN）を読まずに済む幅（左から何列読めばよいか）。0 = 全部読む。
+ * 見出しがすべて定義の列で、重複がないときだけ（定義外の列・見出しのない列の値を、更新で消さないため）
+ */
+function metaWidth_(def, headers) {
+  var known = {};
+  def.columns.forEach(function (c) {
+    known[c[0]] = true;
+  });
+  var seen = {};
+  var width = 0;
+  for (var i = 0; i < headers.length; i++) {
+    var h = headers[i];
+    if (!h || !known[h] || seen[h]) return 0;
+    seen[h] = true;
+    if (!/^chunk_\d+$/.test(h)) width = i + 1;
+  }
+  return width;
 }
 
 function emptyTable_(name, sheet) {
@@ -299,6 +341,12 @@ function commitContext_(ctx) {
   pending.forEach(function (n) {
     if (!tables[n].sheet) throw appError_('MIGRATION_REQUIRED', 'データの保存先の更新（移行）が終わっていません。管理者に連絡してください。');
     if (tables[n].missing.length) throw appError_('MIGRATION_REQUIRED', 'データの保存先の更新（移行）が終わっていません。管理者に連絡してください。');
+    // 中身の列を読んでいない表の更新は、全列を置き換える更新（upsertSnapshotRow_）だけ。書く前に確かめる（何も書かずに止める）
+    if (tables[n].partial) {
+      tables[n].rows.forEach(function (rec) {
+        if (rec._dirty && !rec._deleted && !rec._complete) throw appError_('INTERNAL', '公開データの行の一部だけを更新しようとしました。');
+      });
+    }
   });
   var snap = tables.PublicSnapshots;
   var snapOnlyDeletes = snap && snap.changed && !snap.added.length && !snap.rows.some(function (r) {
@@ -596,7 +644,17 @@ function createContext_(ss, actor, user) {
     now: nowIso_(),
     history: [],
     table: function (name) {
-      if (!cache[name]) cache[name] = readTable_(ss, name);
+      var t = cache[name];
+      if (t && !t.appendOnly) return t;
+      var full = readTable_(ss, name, name === 'PublicSnapshots' ? 'meta' : undefined);
+      // 先に行を足すだけで開いていた（appendTable）: まだ書いていない行を引き継ぐ（書いた後なら、読み直した表に入っている）
+      if (t && t.changed) appendRecords_(full, t.added);
+      cache[name] = full;
+      return full;
+    },
+    /** 行を足すだけの表（見出しだけ読む）。後で table(name) を呼べば全部読み直す */
+    appendTable: function (name) {
+      if (!cache[name]) cache[name] = readTable_(ss, name, 'append');
       return cache[name];
     },
     invalidate: function () {},
@@ -622,7 +680,8 @@ function recordHistory_(ctx, action, entity, entityId, eventId, before, after) {
 
 function flushHistory_(ctx) {
   if (!ctx.history.length) return;
-  var table = ctx.table('History');
+  // historyAppendOnly: 応答に履歴を載せない操作（差分応答）。全大会の履歴を読まず、見出しだけ読んで行を足す
+  var table = ctx.historyAppendOnly && ctx.appendTable ? ctx.appendTable('History') : ctx.table('History');
   var taken = {};
   ctx.history.forEach(function (h) {
     h.history_id = newId_('HIS', taken);
