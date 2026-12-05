@@ -484,6 +484,35 @@ test('別のアカウントの保存待ちは、送らず・表示せず・消�
   await expect(page.locator('#toast')).toContainText('別のログイン');
 });
 
+test('取り消した保存待ちの後に続く保存待ちは送らない（前の保存が済んだと取り違えない）。結果が分からなかった保存待ちは新しい requestId で入力し直させない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m0 = sample.groups[3].matches[0];
+  const m1 = sample.groups[3].matches[1];
+  const base = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 0, message: '', createdAt: Date.now() };
+  // 別のタブで前の保存待ち（pred）を取り消した直後: 取り消しの印だけが残り、後の保存待ち（予測した版）が残っている
+  const follower = { ...base, id: 'follow-request-0001', matchId: m0.id, rev: m0.rev + 1, after: 'pred-request-0001', state: 'queued', payload: { matchId: m0.id, rev: m0.rev + 1, status: 'final', correction: false, p1Legs: '3', p2Legs: '0' } };
+  // 一度結果が分からなかった後に、サーバーが一時的な障害を返し続けて利用者の操作待ちになった保存待ち
+  const unsure = { ...base, id: 'unsure-request-0001', seq: 2, matchId: m1.id, rev: m1.rev, after: '', state: 'retry', manual: true, unsure: true, payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1' } };
+  await page.addInitScript(([f, u]) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('tpoc-qx:pred-request-0001', String(Date.now()));
+    localStorage.setItem('tpoc-q:' + f.id, JSON.stringify(f));
+    localStorage.setItem('tpoc-q:' + u.id, JSON.stringify(u));
+  }, [follower, unsure]);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ pass }) => pass());
+  const { card } = await openGroupD(page, request, sample);
+  await expect(page.locator('#busy-indicator')).toHaveText('保存できていない結果 2 件');
+  await delay(1500);
+  expect(seen.length).toBe(0);
+  expect((await serverMatch(request, sample, m0.id)).status).not.toBe('final');
+  // 結果が分からなかったもの: 同じ操作として送り直すか取り消すだけ（新しい要求として入力し直させない）
+  const box = card(1).getByRole('alert');
+  await expect(box.getByRole('button', { name: '同じ操作としてもう一度送る' })).toBeVisible();
+  await expect(box.getByRole('button', { name: '入力し直す' })).toHaveCount(0);
+});
+
 /** 5 組 × 6 人の総当たり（各組 15 試合・計 75 試合）を作る */
 async function seedRobin(request) {
   await reset(request, { configured: true });

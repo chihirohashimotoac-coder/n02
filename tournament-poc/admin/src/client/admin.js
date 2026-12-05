@@ -824,6 +824,8 @@
        - 複数のタブ: 送るのは同時に 1 つのタブだけ（Web Locks。使えないブラウザでは各タブが送り、サーバーが requestId で二重実行を防ぐ） */
 
     var QUEUE_PREFIX = 'tpoc-q:';
+    // 取り消した保存待ちの印（ID → 取り消した時刻）。後に続く保存待ちは、前の保存待ちが「保存できて」消えたときだけ送る
+    var QUEUE_GONE_PREFIX = 'tpoc-qx:';
     var QUEUE_STATE_LABEL = { queued: '保存待ち', sending: '保存中', retry: '再試行待ち', failed: '保存失敗', conflict: '競合', unconfirmed: '保存結果未確認' };
     var QUEUE_ACTIVE = { queued: true, sending: true, retry: true, unconfirmed: true };
     // queueStore: 端末に残っている保存待ちを読める（表示・送信・照合はこれだけで行う。従来の方式に戻しても、残っている分は送り終える）
@@ -881,17 +883,27 @@
 
     function queueAll() {
       var out = [];
+      var gone = [];
       try {
         for (var i = 0; i < win.localStorage.length; i++) {
           var k = win.localStorage.key(i);
           if (k && k.indexOf(QUEUE_PREFIX) === 0) {
             var e = queueRead(k);
             if (e && e.id && e.payload && e.matchId) out.push(e);
-          }
+          } else if (k && k.indexOf(QUEUE_GONE_PREFIX) === 0) gone.push(k);
         }
       } catch (err) {
         return [];
       }
+      // 取り消しの印は、どの保存待ちも後に続いていなくなってから 1 分たったら消す（取り消しと同時に入れた後の保存待ちのため）
+      gone.forEach(function (k) {
+        var id = k.slice(QUEUE_GONE_PREFIX.length);
+        var at = Number(win.localStorage.getItem(k)) || 0;
+        var used = out.some(function (e) {
+          return e.after === id;
+        });
+        if (!used && Date.now() - at > 60000) queueWrite(k, null);
+      });
       return out.sort(function (a, b) {
         return a.seq - b.seq || (a.id < b.id ? -1 : 1);
       });
@@ -938,14 +950,23 @@
         : [];
     }
 
-    /** 前の保存待ちが保存できていない（失敗・競合・確認待ち）ので、送らずに待っている後の保存待ち { id: true } */
+    /** 前の保存待ちを取り消した（保存していない） */
+    function queueGone(id) {
+      try {
+        return !!id && win.localStorage.getItem(QUEUE_GONE_PREFIX + id) !== null;
+      } catch (err) {
+        return true;
+      }
+    }
+
+    /** 前の保存待ちが保存できていない（失敗・競合・確認待ち・取り消した）ので、送らずに待っている後の保存待ち { id: true } */
     function queueStuck(list) {
       var byId = {};
       var stuck = {};
       list.forEach(function (e) {
         // 古い順なので、前の保存待ちは先に見ている
         var prev = e.after && byId[e.after];
-        if (prev && (stuck[prev.id] || queueIsProblem(prev))) stuck[e.id] = true;
+        if (prev ? stuck[prev.id] || queueIsProblem(prev) : queueGone(e.after)) stuck[e.id] = true;
         byId[e.id] = e;
       });
       return stuck;
@@ -1094,6 +1115,27 @@
     function saveResult(m, payload, okMessage, cleanup) {
       // 進出の確認の表示は、結果を変えたら作り直してもらう（確認した内容と違う進出にしない）
       invalidateAdvPreview();
+      if (state.detail && queueStore && queueActor()) {
+        var last0 = queueFor(state.detail.event.id).filter(function (e) {
+          return e.matchId === m.id;
+        }).pop();
+        // 送る版は、前の保存待ちの後の版か、なければサーバーの版（取り消した保存待ちの後の版を、古い入力欄から送らない）。
+        // 前の保存待ちが保存できていない・取り消し中のときは、その後に入れない
+        var server = null;
+        state.detail.stages.some(function (st) {
+          return stageSections(st).some(function (sec) {
+            return sec.matches.some(function (x) {
+              if (x.id === m.id) server = x;
+              return !!server;
+            });
+          });
+        });
+        if ((last0 && (queueIsProblem(last0) || last0.state === 'discarded')) || payload.rev !== (last0 ? last0.rev + 1 : server && server.rev)) {
+          toast('error', last0 && queueIsProblem(last0) ? 'この試合には保存できていない結果があります。その結果を確かめて（入力し直すか取り消して）から、もう一度押してください。' : '表示が最新ではありません。最新の内容を読み込みます。確かめてから、もう一度押してください。');
+          loadDetail(state.detail.event.id, true);
+          return Promise.resolve(false);
+        }
+      }
       if (!queueOn || !state.detail || !queueActor()) {
         return mutate('saveMatchResult', payload, okMessage).then(function (data) {
           if (data) {
@@ -1110,21 +1152,6 @@
       });
       // 同じ試合の保存待ちが残っていれば、その後に送る（置き換えない: 別のタブが送り始めた内容と取り違えないため）
       var last = mine[mine.length - 1];
-      // 送る版は、前の保存待ちの後の版か、なければサーバーの版（取り消した保存待ちの後の版を、古い入力欄から送らない）
-      var server = null;
-      state.detail.stages.some(function (st) {
-        return stageSections(st).some(function (sec) {
-          return sec.matches.some(function (x) {
-            if (x.id === m.id) server = x;
-            return !!server;
-          });
-        });
-      });
-      if (payload.rev !== (last ? last.rev + 1 : server && server.rev)) {
-        toast('error', '表示が最新ではありません。最新の内容を読み込みます。確かめてから、もう一度押してください。');
-        loadDetail(eventId, true);
-        return Promise.resolve(false);
-      }
       var id = newRequestId();
       var e = {
         v: 1,
@@ -1152,6 +1179,7 @@
       return Promise.resolve(true);
     }
     var queueSeq = 0;
+    var queueSavedEpoch = 0; // 保存待ちが保存できるたびに増える（どの大会でも・どのタブでも）
     var queueMine = {}; // このタブで入力した保存待ち { id: true }。保存できたら、どのタブが送ってもこのタブで知らせる
     var queueSaved = {}; // 前に知らせてから保存できた試合 { 試合 ID: 状態 }
     var queueLastMessage = '';
@@ -1240,7 +1268,7 @@
       var wait = 0;
       var pick = null;
       all.some(function (e) {
-        if (e.manual || queueStalled[e.id] || !QUEUE_ACTIVE[e.state] || (e.after && ids[e.after])) return false;
+        if (e.manual || queueStalled[e.id] || !QUEUE_ACTIVE[e.state] || (e.after && (ids[e.after] || queueGone(e.after)))) return false;
         if (e.nextAt && e.nextAt > now) {
           wait = wait ? Math.min(wait, e.nextAt - now) : e.nextAt - now;
           return false;
@@ -1285,7 +1313,7 @@
       var pick = nextQueueEntry(queueAll()).entry;
       if (!pick) return Promise.resolve();
       // 前に送ったまま結果が分からない（送っていたタブが閉じた・ページを読み込み直した）: 同じ requestId で確かめる
-      if (pick.state === 'sending' || pick.state === 'unconfirmed') return verifyQueue(pick);
+      if (pick.state === 'sending' || pick.state === 'unconfirmed' || pick.unsure) return verifyQueue(pick);
       pick.state = 'sending';
       pick.message = '';
       if (!queueSave(pick)) return Promise.resolve(queueStall(pick));
@@ -1308,6 +1336,7 @@
         function (data) {
           queueSending = null;
           mutationEpoch++;
+          queueSavedEpoch++;
           queueRemove(e);
           queueNoteSaved(e);
           applyQueueResult(e, data);
@@ -1368,6 +1397,8 @@
         if (!queueSave(e)) queueStall(e);
         return queueRepaint(e.eventId);
       }
+      // 一度でも結果が分からなかった保存待ちは、その後の応答が何であっても新しい requestId で入力し直させない
+      if (code === 'UNCONFIRMED') e.unsure = true;
       var cause = code === 'UNCONFIRMED' && err.cause ? err.cause.code : '';
       if (cause === 'CONFLICT' || cause === 'ALREADY_FINAL') {
         // 同じ requestId で送り直したが、サーバーはこの要求を実行した記録を持たず、試合の版は変わっていた:
@@ -1418,6 +1449,7 @@
         return Promise.resolve();
       }
       pick.state = 'sending';
+      pick.unsure = true;
       if (!queueSave(pick)) return Promise.resolve(queueStall(pick));
       return sendQueueEntry(pick, true);
     }
@@ -1435,6 +1467,8 @@
       // 新しい方から外す（途中で止まっても、後の保存待ちだけが前の保存待ちなしに残ることがない）
       group.slice().reverse().forEach(function (x) {
         delete queueMine[x.id];
+        // 後に続く保存待ち（別のタブで同時に入れたものを含む）に「保存できた」と取り違えさせない印を先に残す
+        queueWrite(QUEUE_GONE_PREFIX + x.id, String(Date.now()));
         // 別のタブに「保存できた」と取り違えさせないよう、外す前に印を付ける
         x.state = 'discarded';
         queueSave(x);
@@ -1491,6 +1525,7 @@
           var gone = parse(ev.oldValue);
           // 別のタブが送って保存できた（取り消しは 'discarded' の印のあとに消える）
           if (gone && gone.state !== 'discarded' && gone.payload) {
+            queueSavedEpoch++;
             queueNoteSaved(gone);
             savedByPeer = here;
           }
@@ -2431,7 +2466,12 @@
         if (epoch === mutationEpoch) return false;
         if (stillOn(eventId, actor, seq)) {
           state.detailRefreshing = false;
-          if (state.detail && !state.busy) {
+          // まだ何も表示していない（管理者が大会を開いた直後）: 捨てたままにせず読み直す
+          if (!state.detail) {
+            loadDetail(eventId, background);
+            return true;
+          }
+          if (!state.busy) {
             if (background) renderBackground();
             else render();
           }
@@ -2462,7 +2502,10 @@
               return loadDetail(eventId);
             });
           }
-          if (state.detail) render();
+          if (state.detail) {
+            if (background) renderBackground();
+            else render();
+          }
           return handleError(err);
         });
     }
@@ -4149,7 +4192,7 @@
     /** 不戦勝・途中棄権・失格（F15）。記録上の勝者と、実際の Leg 数（途中棄権・失格のときだけ・任意）を分けて記録する */
     function specialResultEditor(m, sets) {
       var open = state.specialOpen[m.id];
-      var toggle = el('button', { className: 'btn btn--ghost btn--small', type: 'button', text: open ? '特殊な結果を閉じる' : '不戦勝・棄権・失格', 'aria-expanded': String(!!open), onClick: function () { state.specialOpen[m.id] = !open; render(); } });
+      var toggle = el('button', { className: 'btn btn--ghost btn--small', type: 'button', text: open ? '特殊な結果を閉じる' : '不戦勝・棄権・失格', 'aria-expanded': String(!!open), onClick: function () { state.specialOpen[m.id] = !open; if (open) delete state.specialDraft[m.id]; render(); } });
       if (!open) return el('div', { className: 'btn-row' }, [toggle]);
       var idp = 'sp-' + m.id + '-';
       var type = el('select', { className: 'input input--auto', id: idp + 'type' }, [
@@ -4166,17 +4209,16 @@
       l1.className = l2.className = 'legs-input legs-input--small';
       var legsRow = el('div', { className: 'match-editor__legs' }, [el('span', { className: 'muted small', text: 'その時点の Leg（任意）' }), l1, el('span', { className: 'muted small', text: '-' }), l2]);
       var note = el('input', { className: 'input', id: idp + 'note', maxlength: 200, placeholder: '理由（必須。運営画面だけに表示）' });
-      // 保存できなかった特殊な結果を「入力し直す」で戻した値（同じ版のときだけ）
+      // 保存できなかった特殊な結果を「入力し直す」で戻した値（保存するか閉じるまで残す）。その後に試合が変わっていれば知らせる
       var back = state.specialDraft[m.id];
+      var backNote = null;
       if (back) {
-        delete state.specialDraft[m.id];
-        if (back.rev === m.rev) {
-          type.value = back.type;
-          winner.value = back.winner;
-          note.value = back.note;
-          l1.value = back.l1;
-          l2.value = back.l2;
-        }
+        type.value = back.type;
+        winner.value = back.winner;
+        note.value = back.note;
+        l1.value = back.l1;
+        l2.value = back.l2;
+        if (back.rev !== m.rev) backNote = el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力を戻しました。その後にこの試合の結果が変わっています。今の結果と対戦者を確かめてから確定してください。' });
       }
       var syncType = function () {
         legsRow.hidden = type.value === 'walkover';
@@ -4185,6 +4227,7 @@
       syncType();
       return el('div', { className: 'special-result' }, [
         el('div', { className: 'btn-row' }, [toggle]),
+        backNote,
         el('div', { className: 'row row--tight' }, [type, winner]),
         legsRow,
         note,
@@ -4204,6 +4247,7 @@
               }
               saveResult(m, { matchId: m.id, rev: m.rev, status: 'final', correction: m.storedStatus === 'final', resultType: type.value, winnerSide: Number(winner.value), note: note.value, p1Legs: l1.value.trim(), p2Legs: l2.value.trim() }, '記録しました。', function () {
                 delete state.specialOpen[m.id];
+                delete state.specialDraft[m.id];
                 delete state.editing[m.id];
                 delete state.drafts[m.id];
               });
@@ -4350,7 +4394,7 @@
       if (e.state === 'queued' && e.after) label = '保存待ち（前の保存の後）';
       if (!problem) return { label: label, problem: false, body: e.message ? el('p', { className: 'muted small', text: e.message }) : null };
       // 保存できたか分からないもの: 新しい要求で入力し直させない（同じ操作として送り直すか、取り消してサーバーの内容を見る）
-      var actions = e.state === 'unconfirmed' ? [] : [el('button', { className: 'btn btn--small', type: 'button', text: '入力し直す', onClick: function () { queueDiscard(e, true); } })];
+      var actions = e.state === 'unconfirmed' || e.unsure ? [] : [el('button', { className: 'btn btn--small', type: 'button', text: '入力し直す', onClick: function () { queueDiscard(e, true); } })];
       if (e.state === 'unconfirmed' || e.state === 'retry') actions.unshift(el('button', { className: 'btn btn--small btn--primary', type: 'button', text: '同じ操作としてもう一度送る', onClick: function () { queueResend(e); } }));
       actions.push(el('button', { className: 'btn btn--small btn--ghost', type: 'button', text: 'この入力を取り消す', onClick: function () { queueDiscard(e, false); } }));
       return {
@@ -6951,14 +6995,25 @@
         panel.appendChild(el('p', { className: 'muted small', text: '所属の違いはありません（順位・入替戦の結果だけが変わりました）。記録として承認してください。' }));
       }
       if (!s.canEdit) return panel;
+      // 前期・この期の保存待ちがある間、描いた後に試合結果が保存されたときは送らない（古い前期の結果で所属を変えない）
+      var drawnAt = queueSavedEpoch;
+      var blocked = function () {
+        if (queuePending(d.event.id) || (s.prevEventId && queuePending(s.prevEventId))) return true;
+        if (drawnAt === queueSavedEpoch) return false;
+        toast('error', '試合結果が保存されたため、前期の結果との違いを読み直します。確かめてから、もう一度押してください。');
+        loadDetail(d.event.id, true);
+        return true;
+      };
       var reason = el('input', { className: 'input', id: 'drift-reason', maxlength: 200, placeholder: '理由（必須）' });
       panel.appendChild(field('理由（記録に残ります。運営画面だけ）', reason));
       panel.appendChild(el('div', { className: 'btn-row' }, [
         el('button', { className: 'btn btn--primary', type: 'button', 'data-mut': true, text: 'チェックした選手の所属を反映', onClick: function () {
+          if (blocked()) return;
           var apply = drift.diffs.filter(function (x) { return picks[x.key] && x.canApply; }).map(function (x) { return x.key; });
           mutate('reconcileNextSeason', { eventId: d.event.id, rev: s.seasonRev, apply: apply, reason: reason.value }, function (r) { return r.applied + ' 人の所属を反映しました。'; });
         } }),
         el('button', { className: 'btn', type: 'button', 'data-mut': true, text: '残りは記録として承認（所属は変えない）', onClick: function () {
+          if (blocked()) return;
           var apply = drift.diffs.filter(function (x) { return picks[x.key] && x.canApply; }).map(function (x) { return x.key; });
           mutate('reconcileNextSeason', { eventId: d.event.id, rev: s.seasonRev, apply: apply, acknowledge: true, reason: reason.value }, '承認を記録しました。');
         } }),
