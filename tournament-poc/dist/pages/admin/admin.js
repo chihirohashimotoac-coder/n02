@@ -646,7 +646,8 @@
       }
       if (data && data.duplicate) {
         toast('ok', '前の送信で保存されていました。最新の状態を読み込みます。');
-        if (state.eventId) return loadDetail(state.eventId).then(function () {
+        // 後ろの読み込みとして読む（訂正中のほかの試合の欄・入力中の下書きを消さない。保存できた応答と同じ扱い）
+        if (state.eventId) return loadDetail(state.eventId, true).then(function () {
           return data;
         });
         return loadBoot().then(function () {
@@ -1502,10 +1503,10 @@
           // 特殊な結果: 種類・勝者・理由・Leg を特殊な結果の欄に戻す
           state.specialOpen[x.matchId] = true;
           state.editing[x.matchId] = true; // 確定済みの試合の訂正なら、訂正の欄を開いたままにする
-          state.specialDraft[x.matchId] = { rev: x.rev, type: p.resultType, winner: String(p.winnerSide || 1), note: p.note || '', l1: str(p.p1Legs), l2: str(p.p2Legs) };
+          state.specialDraft[x.matchId] = { actor: x.actor, rev: x.rev, type: p.resultType, winner: String(p.winnerSide || 1), note: p.note || '', l1: str(p.p1Legs), l2: str(p.p2Legs) };
         } else {
           state.editing[x.matchId] = true; // 確定済みの試合の訂正なら、訂正の欄を開く（閉じた欄では下書きが捨てられる）
-          state.drafts[x.matchId] = { rev: x.rev, fromQueue: true, p1: str(sets ? p.p1Sets : p.p1Legs), p2: str(sets ? p.p2Sets : p.p2Legs), l1: sets ? str(p.p1Legs) : '', l2: sets ? str(p.p2Legs) : '' };
+          state.drafts[x.matchId] = { actor: x.actor, rev: x.rev, fromQueue: true, p1: str(sets ? p.p1Sets : p.p1Legs), p2: str(sets ? p.p2Sets : p.p2Legs), l1: sets ? str(p.p1Legs) : '', l2: sets ? str(p.p2Legs) : '' };
         }
       }
       paintQueue();
@@ -4235,6 +4236,11 @@
       var note = el('input', { className: 'input', id: idp + 'note', maxlength: 200, placeholder: '理由（必須。運営画面だけに表示）' });
       // 保存できなかった特殊な結果を「入力し直す」で戻した値（保存するか閉じるまで残す）。その後に試合が変わっていれば知らせる
       var back = state.specialDraft[m.id];
+      // 戻した入力は、入力した人のログインのときだけ出す（ログインが変わったら捨てる）
+      if (back && back.actor !== queueActor()) {
+        delete state.specialDraft[m.id];
+        back = null;
+      }
       var backNote = null;
       if (back) {
         type.value = back.type;
@@ -4306,6 +4312,11 @@
       }
       var need = fixed ? spec.bestOf : legsToWin(spec.bestOf);
       var draft = state.drafts[m.id];
+      // 戻した入力は、入力した人のログインのときだけ出す（ログインが変わったら捨てる）
+      if (draft && draft.fromQueue && draft.actor !== queueActor()) {
+        delete state.drafts[m.id];
+        draft = null;
+      }
       // 保存できなかった入力を「入力し直す」で戻した下書きは、その後に試合が変わっても捨てない（知らせて確かめてもらう）
       var staleBack = !!(draft && draft.fromQueue && draft.rev !== m.rev && !locked);
       if (draft && !staleBack && (draft.rev !== m.rev || locked)) {
