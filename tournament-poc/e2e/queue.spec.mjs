@@ -1,5 +1,6 @@
 // 試合結果の保存待ち（保存キュー）: 押したらすぐ画面に出し、保存は後ろで行う。
-// 端末に残す・再読み込みしても残る・結果が分からない保存はサーバーの内容と照合する（同じ requestId のまま）・
+// 端末に残す・再読み込みしても残る・結果が分からない保存は同じ requestId で送り直して確かめる・
+// 1 試合に保存待ちは 1 件（保存待ちの間はその試合を入力させない）・開いている大会の分だけ送る・
 // 他の人の変更を上書きしない・保存待ちがある間はほかの書き込みを待たせる・遅れた応答で新しい入力を消さない・
 // 複数のタブで二重に送らない・別のアカウントの保存待ちを送らない／表示しない。
 // 従来の保存（optimisticResults: false）の保証は save-outcome.spec.mjs で確かめる。まとめて確定はどちらの方式でも
@@ -200,7 +201,7 @@ test('保存はされたが応答が消えた: 同じ requestId で送り直し�
   await expect(card(1).locator('.status')).toHaveText('確定済み');
 });
 
-test('届かなかった保存と同じ内容を別の人が先に保存した: 自分の保存とみなさず「競合」にし、同じ試合の後の保存待ちも送らない', async ({ page, request }) => {
+test('届かなかった保存と同じ内容を別の人が先に保存した: 自分の保存とみなさず「競合」にする。保存待ちの間はその試合を入力させない', async ({ page, request }) => {
   const sample = await publishedSample(request);
   await routeAppsScript(page, request);
   let release;
@@ -214,20 +215,18 @@ test('届かなかった保存と同じ内容を別の人が先に保存した: 
   await card(0).locator('input').nth(0).fill('1');
   await card(0).locator('input').nth(1).fill('0');
   await card(0).getByRole('button', { name: '進行中として保存' }).click();
-  // 続けて同じ試合を 0-3 で確定する（前の保存の後の版で送る保存待ち）
-  await card(0).locator('input').nth(0).fill('0');
-  await card(0).locator('input').nth(1).fill('3');
-  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  // 1 試合に保存待ちは 1 件だけ: 保存が終わるまで、その試合の入力欄とボタンを止める（前の保存の後に続けて入れさせない）
+  await expect(card(0).locator('input').nth(0)).toBeDisabled();
+  await expect(card(0).getByRole('button', { name: '確定', exact: true })).toHaveCount(0);
+  await expect(card(0).getByRole('button', { name: '進行中として保存' })).toHaveCount(0);
   await expect.poll(() => seen.length).toBe(2);
   // その間に、別の人が同じ試合を同じ内容（1-0・進行中）で保存する
   expect((await adminCall(request, 'saveMatchResult', seen[0].payload, sample.auth)).ok).toBe(true);
   release();
   const alert = card(0).getByRole('alert');
   await expect(alert).toContainText('1-0・進行中');
-  await expect(page.locator('#busy-indicator')).toHaveText('保存できていない結果 2 件');
+  await expect(page.locator('#busy-indicator')).toHaveText('保存できていない結果 1 件');
   await delay(1000);
-  // 後の保存待ち（0-3 の確定）は送っていない。サーバーは別の人の保存のまま
-  expect(seen.filter((x) => x.payload.status === 'final').length).toBe(0);
   const s = await serverMatch(request, sample, ids[0]);
   expect([s.status, s.p1.legs, s.p2.legs]).toEqual([seen[0].payload.status, 1, 0]);
   expect(new Set(seen.map((x) => x.requestId)).size).toBe(1);
@@ -300,10 +299,12 @@ test('保存待ちがある間のほかの書き込み（予定の保存）は�
   await card(3).locator('input').nth(0).fill('3');
   await card(3).locator('input').nth(1).fill('2');
   await card(3).getByRole('button', { name: '確定', exact: true }).click();
-  // 同じ試合の予定（保存待ちの結果の後の版で送る）
-  await card(3).getByRole('button', { name: '予定・延期' }).click();
-  await card(3).getByLabel('ボード').fill('7');
-  await card(3).getByRole('button', { name: '予定を保存' }).click();
+  // 保存待ちの試合の予定は、保存が終わるまで変えさせない（その試合の版が変わるため）
+  await expect(card(3).getByRole('button', { name: '予定・延期' })).toHaveCount(0);
+  // 別の試合の予定: 試合結果の保存が終わってから送る
+  await card(2).getByRole('button', { name: '予定・延期' }).click();
+  await card(2).getByLabel('ボード').fill('7');
+  await card(2).getByRole('button', { name: '予定を保存' }).click();
   await expect(page.locator('#toast .toast', { hasText: '予定を保存しました。' })).toBeVisible({ timeout: 15000 });
   expect(log).toEqual(['send:saveMatchResult', 'done:saveMatchResult', 'send:setSchedule', 'done:setSchedule']);
 });
@@ -407,7 +408,7 @@ test('遅れて届いた保存の応答で、別のタブで入力しかけた i
 test('従来の方式（optimisticResults: false）に戻しても、端末に残っている自分の保存待ちは表示し、送り終える', async ({ page, request }) => {
   const sample = await publishedSample(request);
   const m = sample.groups[3].matches[0];
-  const own = { v: 1, id: 'own-request-0001', seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, matchId: m.id, rev: m.rev, after: '', payload: { matchId: m.id, rev: m.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '2' }, okMessage: '', state: 'queued', tries: 0, message: '', createdAt: Date.now() };
+  const own = { v: 1, id: 'own-request-0001', seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, matchId: m.id, rev: m.rev, payload: { matchId: m.id, rev: m.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '2' }, okMessage: '', state: 'queued', tries: 0, message: '', createdAt: Date.now() };
   await page.addInitScript((e) => {
     if (!sessionStorage.getItem('seeded')) {
       localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
@@ -484,67 +485,33 @@ test('別のアカウントの保存待ちは、送らず・表示せず・消�
   await expect(page.locator('#toast')).toContainText('別のログイン');
 });
 
-test('取り消した保存待ちの後に続く保存待ちは送らない（前の保存が済んだと取り違えない）。結果が分からなかった保存待ちは新しい requestId で入力し直させない', async ({ page, request }) => {
+test('結果が分からなかった保存待ちは新しい requestId で入力し直させない（同じ操作として送り直すか取り消すだけ）', async ({ page, request }) => {
   const sample = await publishedSample(request);
-  const m0 = sample.groups[3].matches[0];
   const m1 = sample.groups[3].matches[1];
-  const base = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 0, message: '', createdAt: Date.now() };
-  // 別のタブで前の保存待ち（pred）を取り消した直後: 取り消しの印だけが残り、後の保存待ち（予測した版）が残っている
-  const follower = { ...base, id: 'follow-request-0001', matchId: m0.id, rev: m0.rev + 1, after: 'pred-request-0001', state: 'queued', payload: { matchId: m0.id, rev: m0.rev + 1, status: 'final', correction: false, p1Legs: '3', p2Legs: '0' } };
   // 一度結果が分からなかった後に、サーバーが一時的な障害を返し続けて利用者の操作待ちになった保存待ち
-  const unsure = { ...base, id: 'unsure-request-0001', seq: 2, matchId: m1.id, rev: m1.rev, after: '', state: 'retry', manual: true, unsure: true, payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1' } };
-  await page.addInitScript(([f, u]) => {
+  const unsure = { v: 1, seq: 2, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 0, message: '', createdAt: Date.now(), id: 'unsure-request-0001', matchId: m1.id, rev: m1.rev, state: 'retry', manual: true, unsure: true, payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1' } };
+  await page.addInitScript((u) => {
     if (sessionStorage.getItem('seeded')) return;
     sessionStorage.setItem('seeded', '1');
-    localStorage.setItem('tpoc-qx:pred-request-0001', String(Date.now()));
-    localStorage.setItem('tpoc-q:' + f.id, JSON.stringify(f));
     localStorage.setItem('tpoc-q:' + u.id, JSON.stringify(u));
-  }, [follower, unsure]);
+  }, unsure);
   await routeAppsScript(page, request);
   const seen = await interceptSaves(page, request, async ({ pass }) => pass());
   const { card } = await openGroupD(page, request, sample);
-  await expect(page.locator('#busy-indicator')).toHaveText('保存できていない結果 2 件');
+  await expect(page.locator('#busy-indicator')).toHaveText('保存できていない結果 1 件');
   await delay(1500);
-  expect(seen.length).toBe(0);
-  expect((await serverMatch(request, sample, m0.id)).status).not.toBe('final');
-  // 結果が分からなかったもの: 同じ操作として送り直すか取り消すだけ（新しい要求として入力し直させない）
+  expect(seen.length).toBe(0); // 利用者の操作待ちなので自動では送らない
   const box = card(1).getByRole('alert');
   await expect(box.getByRole('button', { name: '同じ操作としてもう一度送る' })).toBeVisible();
   await expect(box.getByRole('button', { name: '入力し直す' })).toHaveCount(0);
-  // 取り消しの印で止まった後の保存待ちも、カードに理由と取り消すボタンを出す
-  await expect(card(0).getByRole('alert').getByRole('button', { name: 'この入力を取り消す' })).toBeVisible();
+  await expect(box.getByRole('button', { name: 'この入力を取り消す' })).toBeVisible();
+  // 同じ操作として送ると、同じ requestId で送る
+  await box.getByRole('button', { name: '同じ操作としてもう一度送る' }).click();
+  await waitSaved(page);
+  expect(seen.map((x) => x.requestId)).toEqual([unsure.id]);
 });
 
-test('取り消した保存待ちの後の仮の版で入れた下書きは、別の人の結果の版と同じ数でも、そのまま送らず確かめてもらう', async ({ page, request }) => {
-  const sample = await publishedSample(request);
-  await routeAppsScript(page, request);
-  let release;
-  const gate = new Promise((r) => (release = r));
-  const seen = await interceptSaves(page, request, async ({ pass }) => {
-    await gate;
-    await pass();
-  });
-  const { ids, card } = await openGroupD(page, request, sample);
-  await card(2).locator('input').nth(0).fill('1');
-  await card(2).locator('input').nth(1).fill('0');
-  await card(2).getByRole('button', { name: '進行中として保存' }).click();
-  await expect.poll(() => seen.length).toBe(1);
-  // 保存待ちの後の仮の版の欄に、続けて 2-0 を入れかける（まだ押さない）
-  await card(2).locator('input').nth(0).fill('2');
-  // その間に別の人が同じ試合を 0-1（進行中）で保存する（サーバーの版は仮の版と同じ数になる）
-  expect((await adminCall(request, 'saveMatchResult', { ...seen[0].payload, p1Legs: 0, p2Legs: 1 }, sample.auth)).ok).toBe(true);
-  release();
-  const alert = card(2).getByRole('alert');
-  await expect(alert).toContainText('1-0・進行中');
-  await alert.getByRole('button', { name: 'この入力を取り消す' }).click();
-  await expect(card(2).getByRole('alert')).toContainText('その後にこの試合の結果が変わっています');
-  await card(2).getByRole('button', { name: '進行中として保存' }).click();
-  await expect(page.locator('#toast')).toContainText('取り消した保存待ちの後の版');
-  await delay(1000);
-  expect(seen.length).toBe(1);
-  const s = await serverMatch(request, sample, ids[2]);
-  expect([s.p1.legs, s.p2.legs]).toEqual([0, 1]);
-});
+
 
 test('確定済みの試合の訂正が拒まれた: 「入力し直す」で訂正の欄を開いたまま入力を戻す（入力を消さない）', async ({ page, request }) => {
   const sample = await publishedSample(request);
@@ -639,7 +606,7 @@ test('まとめて確定は保存待ちの方式でも 1 回の要求で応答�
   expect(await finalCount(request, s)).toBe(4);
 });
 
-test('前の保存が別の人の変更で拒まれたら、同じ試合の後の保存待ちは送らない（前の版で他の人の結果を上書きしない）。取り消すと両方外れる', async ({ page, request }) => {
+test('保存待ちが別の人の変更で拒まれた: 上書きせず、取り消した後はサーバーの版で入力し直す（保存待ちの後の仮の版で送らない）', async ({ page, request }) => {
   const sample = await publishedSample(request);
   await routeAppsScript(page, request);
   let release;
@@ -654,47 +621,56 @@ test('前の保存が別の人の変更で拒まれたら、同じ試合の後�
   await card(0).locator('input').nth(1).fill('0');
   await card(0).getByRole('button', { name: '進行中として保存' }).click();
   await expect(card(0).locator('.status')).toHaveText(/進行中（保存(待ち|中)）/);
-  // 続けて同じ試合を 3-1 で確定する（前の保存の後の版で送る保存待ち）
-  await card(0).locator('input').nth(0).fill('3');
-  await card(0).locator('input').nth(1).fill('1');
-  await card(0).getByRole('button', { name: '確定', exact: true }).click();
-  // 送っている間に、別の人が同じ試合を 0-3 で確定する（サーバーの版は 前の保存の後の版 と同じ数になる）
-  expect((await adminCall(request, 'saveMatchResult', { matchId: ids[0], rev: m0.rev, status: 'final', p1Legs: 0, p2Legs: 3 }, sample.auth)).ok).toBe(true);
+  await expect(card(0).locator('input').nth(0)).toBeDisabled();
+  // 送っている間に、別の人が同じ試合を 0-1（進行中）で保存する（サーバーの版は、保存待ちが保存できたときの版と同じ数になる）
+  expect((await adminCall(request, 'saveMatchResult', { matchId: ids[0], rev: m0.rev, status: 'live', p1Legs: 0, p2Legs: 1 }, sample.auth)).ok).toBe(true);
   release();
   const alert = card(0).getByRole('alert');
   await expect(alert).toContainText('1-0・進行中');
-  await expect(page.locator('#busy-indicator')).toHaveText('保存できていない結果 2 件');
-  await delay(1000);
-  expect(seen.filter((x) => x.payload.matchId === ids[0]).length).toBe(1);
+  await expect(page.locator('#busy-indicator')).toHaveText('保存できていない結果 1 件');
   let s = await serverMatch(request, sample, ids[0]);
-  expect([s.status, s.p1.legs, s.p2.legs]).toEqual(['final', 0, 3]);
-  // 問題がある間は、ほかの書き込み（進出・削除など）を止める
+  expect([s.status, s.p1.legs, s.p2.legs]).toEqual(['live', 0, 1]);
   await alert.getByRole('button', { name: 'この入力を取り消す' }).click();
   await waitSaved(page);
-  await expect(card(0).locator('.status')).toHaveText('確定済み');
+  // 取り消すと、別の人の結果とその版で表示する。入力し直した結果はその版で送る
+  await expect(card(0).locator('input').nth(1)).toHaveValue('1');
+  await expect(card(0)).toHaveAttribute('data-rev', String(s.rev));
+  await card(0).locator('input').nth(0).fill('2');
+  await card(0).getByRole('button', { name: '進行中として保存' }).click();
+  await waitSaved(page);
+  expect(seen.map((x) => x.payload.rev)).toEqual([m0.rev, s.rev]);
   s = await serverMatch(request, sample, ids[0]);
-  expect([s.status, s.p1.legs, s.p2.legs]).toEqual(['final', 0, 3]);
+  expect([s.status, s.p1.legs, s.p2.legs]).toEqual(['live', 2, 1]);
   expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')).length)).toBe(0);
 });
 
-test('保存待ちを残したまま大会の一覧へ移っても、後ろで保存を続け、移った先の画面を前の大会に戻さない', async ({ page, request }) => {
+test('保存待ちを残したまま大会の一覧へ移る: 知らせて端末に残し、一覧では送らない。大会を開き直すと続きを送る（移った先の画面を前の大会に戻さない）', async ({ page, context, request }) => {
   const sample = await publishedSample(request);
   await routeAppsScript(page, request);
-  await interceptSaves(page, request, async ({ pass }) => {
-    await delay(2000);
-    await pass();
-  });
+  const seen = await interceptSaves(page, request, async ({ pass }) => pass());
   const { ids, card } = await openGroupD(page, request, sample);
+  // 送れないうちに（オフライン）入力して、一覧へ移る
+  await context.setOffline(true);
   await card(0).locator('input').nth(0).fill('3');
   await card(0).locator('input').nth(1).fill('2');
   await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(page.locator('#busy-indicator')).toHaveText('保存待ち 1 件');
   await page.evaluate(() => {
     window.location.hash = '';
   });
+  await expect(page.locator('#toast')).toContainText('この大会を開くと続きを送ります');
   await expect(page.locator('.event-head__title')).toHaveCount(0);
-  await expect.poll(async () => (await serverMatch(request, sample, ids[0])).status, { timeout: 15000 }).toBe('final');
-  await page.waitForTimeout(500);
+  await context.setOffline(false);
+  // 一覧を開いている間は送らない（開いている大会の分だけ送る）。端末には残る
+  await delay(1500);
+  expect(seen.length).toBe(0);
   await expect(page.locator('.event-head__title')).toHaveCount(0);
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')).length)).toBe(1);
+  // 大会を開き直すと送る
+  await page.goto(`${ADMIN_PAGE}#e=${sample.event.id}`);
+  await waitSaved(page);
+  expect(seen.map((x) => x.payload.matchId)).toEqual([ids[0]]);
+  expect((await serverMatch(request, sample, ids[0])).status).toBe('final');
   expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')).length)).toBe(0);
 });
 
