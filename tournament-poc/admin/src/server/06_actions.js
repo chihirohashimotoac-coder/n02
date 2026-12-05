@@ -69,7 +69,8 @@ function actionBootstrap_(ctx) {
   return {
     appVersion: ADMIN_CONFIG.APP_VERSION,
     // link: { available, pending }（Google ログインのみ）。available > 0 なら画面が linkAccount を呼ぶ
-    role: { kind: user.kind, isPlatformAdmin: user.isPlatformAdmin, email: user.email, eventId: user.eventId, link: link },
+    // queueOwner: 保存待ちの持ち主の印（Google のみ。この版より前のログインを続けている画面が受け取る）
+    role: { kind: user.kind, isPlatformAdmin: user.isPlatformAdmin, email: user.email, eventId: user.eventId, link: link, queueOwner: user.kind === 'google' ? queueOwner_(user.sub) : '' },
     googleLoginReady: !!googleClientId_(),
     storage: storage,
     events: events,
@@ -116,11 +117,15 @@ function actionEventDetail_(ctx, payload) {
  * - built: { bundle, view } … afterEventChange_ が作った大会の構成要素と運営用の表示（includePrivate = true）
  * - publication: syncPublication_ が作った公開データ（snapshotBudget_ で同じものを作り直さない）
  */
-function eventDetail_(ctx, eventId, reuse) {
+function eventDetail_(ctx, eventId, reuse, opts) {
   var built = reuse && reuse.built && reuse.built.bundle.event.event_id === eventId ? reuse.built : null;
   var bundle = built ? built.bundle : collectEvent_(ctx, eventId);
   var view = built ? built.view : buildEventView_(bundle, true);
   var role = eventRole_(ctx.user, bundle.event, ctx);
+  // 差分応答（runMutation_ の detailDelta）の照合用。伏せる前の試合の表示から作る
+  var index = matchViewIndex_(view, role, bundle.event, ctx);
+  view.viewToken = index.token;
+  if (opts) opts.index = index;
   // 主催者の Google アカウントは、本人と管理者にだけ見せる（店舗スタッフ・共同主催者には出さない）
   if (role !== 'owner' && role !== 'admin') delete view.event.ownerEmail;
   view.event.role = role;
@@ -149,6 +154,12 @@ function eventDetail_(ctx, eventId, reuse) {
   view.season = seasonDetail_(ctx, bundle, view, role);
   view.snapshotBudget = snapshotBudget_(bundle, reuse && reuse.publication);
   view.publication = publicationStatus_(ctx, eventId);
+  // 差分応答では履歴を返さない（履歴のシートを読まない。運営画面は履歴タブを開くときに読み直す）
+  if (opts && opts.noHistory) {
+    view.historyOmitted = true;
+    return canSeeEmails_(role) ? view : redactActorLabels_(view, emailMasker_(ctx, bundle.event));
+  }
+  delete view.historyOmitted;
   view.history = ctx
     .table('History')
     .rows.filter(function (h) {
@@ -168,6 +179,68 @@ function eventDetail_(ctx, eventId, reuse) {
     });
   }
   return view;
+}
+
+/* ---------- 差分応答（試合結果の保存） ---------- */
+
+/** 大会の表示（buildEventView_）の中の試合の表示（matchView）か */
+function isMatchView_(o) {
+  return !!o && typeof o === 'object' && !Array.isArray(o) && typeof o.id === 'string' && o.id.indexOf('MAT-') === 0 && !!o.p1 && !!o.p2 && typeof o.status === 'string';
+}
+
+/** 段階（stages・互換用の groups）の中の試合の表示を順にたどる */
+function eachMatchView_(view, fn) {
+  var walk = function (node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) {
+        if (isMatchView_(node[i])) fn(node[i], node, i);
+        else walk(node[i]);
+      }
+      return;
+    }
+    Object.keys(node).forEach(function (k) {
+      if (isMatchView_(node[k])) fn(node[k], node, k);
+      else walk(node[k]);
+    });
+  };
+  walk(view.stages);
+  walk(view.groups);
+}
+
+/**
+ * 試合の表示の索引: 試合 ID → JSON と、全体の照合用の値（token）。
+ * token には見る人の役割・主催者のメールアドレス・見る人自身（メールアドレスの伏せ方は本人かどうかで変わる）も入れる
+ * （伏せ方が変わると、運営画面が持つ表示も変わるため。別の人の表示の token とは一致させない）。
+ * 同じ ID が違う内容で 2 か所に出たら ambiguous（差分は使わない）
+ */
+function matchViewIndex_(view, role, event, ctx) {
+  var json = {};
+  var user = (ctx && ctx.user) || {};
+  var self = user.kind === 'google' ? 'google:' + String(user.sub || '') + ':' + String(user.email || '').toLowerCase() : String(user.label || user.kind || '');
+  var parts = [String(role || ''), String((event && event.owner_email) || ''), self];
+  var ambiguous = false;
+  eachMatchView_(view, function (m) {
+    var s = JSON.stringify(m);
+    if (json[m.id] !== undefined && json[m.id] !== s) ambiguous = true;
+    json[m.id] = s;
+    parts.push(m.id, s);
+  });
+  return { json: json, token: md5Hex_(parts.join('\n')), ambiguous: ambiguous };
+}
+
+/**
+ * 差分応答: 運営画面が持つ表示（base = 保存前の token と同じ）から変わっていない試合を { $same: 試合 ID } に置き換える。
+ * 運営画面は手元の同じ ID の試合で埋め戻す（admin.js の applyDetailDelta）。埋め戻した結果は、全体を読み直した表示と同じになる
+ */
+function compactDetail_(detail, before, after) {
+  if (before.ambiguous || after.ambiguous) return null;
+  var changed = 0;
+  eachMatchView_(detail, function (m, parent, key) {
+    if (before.json[m.id] !== undefined && before.json[m.id] === after.json[m.id]) parent[key] = { $same: m.id };
+    else changed++;
+  });
+  return { base: before.token, token: after.token, changed: changed, detail: detail };
 }
 
 /* ---------- メールアドレスの返却範囲（監査 PR-03） ---------- */
@@ -674,8 +747,16 @@ function actionLogin_(ctx, payload) {
   cache.put(bucket, String(count + 1), 120);
   var id = verifyGoogleIdToken_(payload.idToken);
   var issued = issueSession_({ kind: 'google', sub: id.sub, email: id.email, emailAuthoritative: id.emailAuthoritative });
-  // sub は画面に返さない（サーバーのセッションにだけ置く）
-  return { session: issued.session, expiresAt: issued.expiresAt, email: id.email };
+  // sub は画面に返さない（サーバーのセッションにだけ置く）。運営画面の保存待ちの持ち主の印には、sub から作った値（queueOwner_）を返す
+  return { session: issued.session, expiresAt: issued.expiresAt, email: id.email, queueOwner: queueOwner_(id.sub) };
+}
+
+/**
+ * 運営画面の試合結果の保存待ち（端末に残す）の持ち主の印。Google アカウントごとに不変（sub から作る）で、sub そのものは返さない。
+ * メールアドレスは別のアカウントに使い回されうるので使わない
+ */
+function queueOwner_(sub) {
+  return sub ? md5Hex_('tpoc-queue-owner\n' + sub) : '';
 }
 
 /** 店舗スタッフ: 大会と管理パスワードを確かめてセッションを発行する */

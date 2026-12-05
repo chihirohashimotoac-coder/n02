@@ -132,15 +132,21 @@ function measure(label, n, fn) {
   const reads = [];
   const writes = [];
   const sizes = [];
+  const cells = [];
+  const chars = [];
   for (const k of Object.keys(prof)) delete prof[k];
   for (let i = 0; i < n; i++) {
     const r0 = p.store.stats.reads;
     const w0 = p.store.stats.writes;
+    const c0 = p.store.stats.cellsRead || 0;
+    const ch0 = p.store.stats.charsRead || 0;
     const t = performance.now();
     const res = fn(i);
     times.push(performance.now() - t);
     reads.push(p.store.stats.reads - r0);
     writes.push(p.store.stats.writes - w0);
+    cells.push((p.store.stats.cellsRead || 0) - c0);
+    chars.push((p.store.stats.charsRead || 0) - ch0);
     if (!res.ok) throw new Error(`${label}: ${res.error.code} ${res.error.message}`);
     sizes.push(JSON.stringify(res).length);
     if (i === 0 || i === n - 1) {
@@ -151,7 +157,7 @@ function measure(label, n, fn) {
   }
   const phases = {};
   for (const [k, v] of Object.entries(prof)) phases[k] = { callsPerOp: +(v.calls / n).toFixed(2), msPerOp: +(v.ms / n).toFixed(2) };
-  results[label] = { ms: stats(times), sheetReadsPerOp: reads.reduce((a, b) => a + b, 0) / n, sheetWritesPerOp: writes.reduce((a, b) => a + b, 0) / n, responseChars: Math.round(sizes.reduce((a, b) => a + b, 0) / n), phases };
+  results[label] = { ms: stats(times), sheetReadsPerOp: reads.reduce((a, b) => a + b, 0) / n, sheetWritesPerOp: writes.reduce((a, b) => a + b, 0) / n, cellsReadPerOp: Math.round(cells.reduce((a, b) => a + b, 0) / n), charsReadPerOp: Math.round(chars.reduce((a, b) => a + b, 0) / n), responseChars: Math.round(sizes.reduce((a, b) => a + b, 0) / n), phases };
 }
 
 measure('myEvents (Alice 25 events, 37 total)', reps, () => p.call('myEvents', {}, { auth: alice }));
@@ -204,6 +210,21 @@ if (many > 0) {
   });
   measure(`eventDetail (16 players sample, ${2 * many} events in sheets)`, reps, () => p.call('eventDetail', { eventId: aliceEvents[4] }, { auth: alice }));
 }
+
+// 差分応答（運営画面の保存待ちが送る respond: { delta: viewToken }）。対応していない版は respond を無視して全体を返す。
+// 既存の計測の手順を変えないよう最後に行う（シートには上の大会が入ったまま）
+function measureDelta(label, eventId, n, payloadFor) {
+  let d = p.ok('eventDetail', { eventId }, { auth: alice });
+  const open = (d.stages[0].groups || []).flatMap((g) => g.matches).filter((x) => x.status === 'scheduled');
+  let token = d.viewToken;
+  measure(label, Math.min(n, open.length), (i) => {
+    const res = p.call('saveMatchResult', payloadFor(open[i], i), { auth: alice, request: token ? { respond: { delta: token } } : {} });
+    if (res.ok) token = (res.data.detailDelta && res.data.detailDelta.token) || (res.data.detail && res.data.detail.viewToken);
+    return res;
+  });
+}
+measureDelta('saveMatchResult delta (50 players, public, partitioned)', big, reps, (m, i) => ({ matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: i % 3 }));
+measureDelta('saveMatchResult delta (16 players sample, public)', aliceEvents[8], reps, (m) => ({ matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 }));
 
 const report = { root, note: 'Node.js mock (tests/gas-mock.mjs) timings; NOT Apps Script production latency', node: process.version, results };
 console.log(JSON.stringify(report, null, 2));

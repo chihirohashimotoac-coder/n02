@@ -1502,7 +1502,7 @@ function isOptionalColumn_(col) {
  * v0.8: 読んだ表はメモリ上で変更し（appendRecords_ / updateRecord_ / deleteRecords_）、操作の最後に
  * commitContext_ でまとめて書き込む。途中で検証に失敗した操作は何も書き込まない。
  */
-function readTable_(ss, name) {
+function readTable_(ss, name, mode) {
   var def = SCHEMA[name];
   var sheet = ss.getSheetByName(name);
   if (!sheet) {
@@ -1514,10 +1514,30 @@ function readTable_(ss, name) {
   if (lastRow < 1 || lastCol < 1) {
     throw appError_('NOT_INITIALIZED', 'シート「' + name + '」に見出しがありません。初期化を実行してください。');
   }
-  var values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
-  var headers = values[0].map(function (h) {
-    return String(h).trim();
-  });
+  // mode（読み込む量を減らす。どちらも書き込みの結果は全部読んだときと同じ）:
+  // - 'append': 見出しだけ（行を足すだけの History。行は読まない）
+  // - 'meta': 公開データ（PublicSnapshots）の中身の列（chunk_NN）を読まない。運営用のコードは中身を読まず、更新では全列を置き換える。
+  //   定義外の列・見出しのない列があるときは、その値を残すために全部読む
+  var values;
+  var headers;
+  var partialWidth = 0;
+  if (mode === 'append' || mode === 'meta') {
+    headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+      return String(h).trim();
+    });
+    if (mode === 'append') values = [headers];
+    else {
+      partialWidth = metaWidth_(def, headers);
+      if (partialWidth) values = partialWidth === lastCol ? sheet.getRange(1, 1, lastRow, lastCol).getValues() : [headers].concat(lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, partialWidth).getValues() : []);
+    }
+  }
+  if (!values) {
+    values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+    headers = values[0].map(function (h) {
+      return String(h).trim();
+    });
+    partialWidth = 0;
+  }
   var index = {};
   headers.forEach(function (h, i) {
     if (h && index[h] === undefined) index[h] = i;
@@ -1535,6 +1555,8 @@ function readTable_(ss, name) {
   table.width = lastCol;
   table.lastRow = lastRow;
   table.missing = missing;
+  table.appendOnly = mode === 'append';
+  table.partial = partialWidth > 0 && partialWidth < lastCol;
   for (var r = 1; r < values.length; r++) {
     var raw = values[r];
     var key = coerceCell_(raw[index[def.key]], 'text').trim();
@@ -1548,6 +1570,26 @@ function readTable_(ss, name) {
   }
   reindexTable_(table);
   return table;
+}
+
+/**
+ * 中身の列（chunk_NN）を読まずに済む幅（左から何列読めばよいか）。0 = 全部読む。
+ * 見出しがすべて定義の列で、重複がないときだけ（定義外の列・見出しのない列の値を、更新で消さないため）
+ */
+function metaWidth_(def, headers) {
+  var known = {};
+  def.columns.forEach(function (c) {
+    known[c[0]] = true;
+  });
+  var seen = {};
+  var width = 0;
+  for (var i = 0; i < headers.length; i++) {
+    var h = headers[i];
+    if (!h || !known[h] || seen[h]) return 0;
+    seen[h] = true;
+    if (!/^chunk_\d+$/.test(h)) width = i + 1;
+  }
+  return width;
 }
 
 function emptyTable_(name, sheet) {
@@ -1743,6 +1785,12 @@ function commitContext_(ctx) {
   pending.forEach(function (n) {
     if (!tables[n].sheet) throw appError_('MIGRATION_REQUIRED', 'データの保存先の更新（移行）が終わっていません。管理者に連絡してください。');
     if (tables[n].missing.length) throw appError_('MIGRATION_REQUIRED', 'データの保存先の更新（移行）が終わっていません。管理者に連絡してください。');
+    // 中身の列を読んでいない表の更新は、全列を置き換える更新（upsertSnapshotRow_）だけ。書く前に確かめる（何も書かずに止める）
+    if (tables[n].partial) {
+      tables[n].rows.forEach(function (rec) {
+        if (rec._dirty && !rec._deleted && !rec._complete) throw appError_('INTERNAL', '公開データの行の一部だけを更新しようとしました。');
+      });
+    }
   });
   var snap = tables.PublicSnapshots;
   var snapOnlyDeletes = snap && snap.changed && !snap.added.length && !snap.rows.some(function (r) {
@@ -2040,7 +2088,17 @@ function createContext_(ss, actor, user) {
     now: nowIso_(),
     history: [],
     table: function (name) {
-      if (!cache[name]) cache[name] = readTable_(ss, name);
+      var t = cache[name];
+      if (t && !t.appendOnly) return t;
+      var full = readTable_(ss, name, name === 'PublicSnapshots' ? 'meta' : undefined);
+      // 先に行を足すだけで開いていた（appendTable）: まだ書いていない行を引き継ぐ（書いた後なら、読み直した表に入っている）
+      if (t && t.changed) appendRecords_(full, t.added);
+      cache[name] = full;
+      return full;
+    },
+    /** 行を足すだけの表（見出しだけ読む）。後で table(name) を呼べば全部読み直す */
+    appendTable: function (name) {
+      if (!cache[name]) cache[name] = readTable_(ss, name, 'append');
       return cache[name];
     },
     invalidate: function () {},
@@ -2066,7 +2124,8 @@ function recordHistory_(ctx, action, entity, entityId, eventId, before, after) {
 
 function flushHistory_(ctx) {
   if (!ctx.history.length) return;
-  var table = ctx.table('History');
+  // historyAppendOnly: 応答に履歴を載せない操作（差分応答）。全大会の履歴を読まず、見出しだけ読んで行を足す
+  var table = ctx.historyAppendOnly && ctx.appendTable ? ctx.appendTable('History') : ctx.table('History');
   var taken = {};
   ctx.history.forEach(function (h) {
     h.history_id = newId_('HIS', taken);
@@ -5101,6 +5160,7 @@ function upsertSnapshotRow_(ctx, table, key, json, version, isDefault) {
     Object.keys(rec).forEach(function (k) {
       existing[k] = rec[k];
     });
+    existing._complete = true; // 全列を置き換えた（中身の列を読んでいない表でも書ける。03_storage.js の commitContext_）
     updateRecord_(table, existing);
   } else {
     appendRecords_(table, [rec]);
@@ -5297,7 +5357,8 @@ function actionBootstrap_(ctx) {
   return {
     appVersion: ADMIN_CONFIG.APP_VERSION,
     // link: { available, pending }（Google ログインのみ）。available > 0 なら画面が linkAccount を呼ぶ
-    role: { kind: user.kind, isPlatformAdmin: user.isPlatformAdmin, email: user.email, eventId: user.eventId, link: link },
+    // queueOwner: 保存待ちの持ち主の印（Google のみ。この版より前のログインを続けている画面が受け取る）
+    role: { kind: user.kind, isPlatformAdmin: user.isPlatformAdmin, email: user.email, eventId: user.eventId, link: link, queueOwner: user.kind === 'google' ? queueOwner_(user.sub) : '' },
     googleLoginReady: !!googleClientId_(),
     storage: storage,
     events: events,
@@ -5344,11 +5405,15 @@ function actionEventDetail_(ctx, payload) {
  * - built: { bundle, view } … afterEventChange_ が作った大会の構成要素と運営用の表示（includePrivate = true）
  * - publication: syncPublication_ が作った公開データ（snapshotBudget_ で同じものを作り直さない）
  */
-function eventDetail_(ctx, eventId, reuse) {
+function eventDetail_(ctx, eventId, reuse, opts) {
   var built = reuse && reuse.built && reuse.built.bundle.event.event_id === eventId ? reuse.built : null;
   var bundle = built ? built.bundle : collectEvent_(ctx, eventId);
   var view = built ? built.view : buildEventView_(bundle, true);
   var role = eventRole_(ctx.user, bundle.event, ctx);
+  // 差分応答（runMutation_ の detailDelta）の照合用。伏せる前の試合の表示から作る
+  var index = matchViewIndex_(view, role, bundle.event, ctx);
+  view.viewToken = index.token;
+  if (opts) opts.index = index;
   // 主催者の Google アカウントは、本人と管理者にだけ見せる（店舗スタッフ・共同主催者には出さない）
   if (role !== 'owner' && role !== 'admin') delete view.event.ownerEmail;
   view.event.role = role;
@@ -5377,6 +5442,12 @@ function eventDetail_(ctx, eventId, reuse) {
   view.season = seasonDetail_(ctx, bundle, view, role);
   view.snapshotBudget = snapshotBudget_(bundle, reuse && reuse.publication);
   view.publication = publicationStatus_(ctx, eventId);
+  // 差分応答では履歴を返さない（履歴のシートを読まない。運営画面は履歴タブを開くときに読み直す）
+  if (opts && opts.noHistory) {
+    view.historyOmitted = true;
+    return canSeeEmails_(role) ? view : redactActorLabels_(view, emailMasker_(ctx, bundle.event));
+  }
+  delete view.historyOmitted;
   view.history = ctx
     .table('History')
     .rows.filter(function (h) {
@@ -5396,6 +5467,68 @@ function eventDetail_(ctx, eventId, reuse) {
     });
   }
   return view;
+}
+
+/* ---------- 差分応答（試合結果の保存） ---------- */
+
+/** 大会の表示（buildEventView_）の中の試合の表示（matchView）か */
+function isMatchView_(o) {
+  return !!o && typeof o === 'object' && !Array.isArray(o) && typeof o.id === 'string' && o.id.indexOf('MAT-') === 0 && !!o.p1 && !!o.p2 && typeof o.status === 'string';
+}
+
+/** 段階（stages・互換用の groups）の中の試合の表示を順にたどる */
+function eachMatchView_(view, fn) {
+  var walk = function (node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) {
+        if (isMatchView_(node[i])) fn(node[i], node, i);
+        else walk(node[i]);
+      }
+      return;
+    }
+    Object.keys(node).forEach(function (k) {
+      if (isMatchView_(node[k])) fn(node[k], node, k);
+      else walk(node[k]);
+    });
+  };
+  walk(view.stages);
+  walk(view.groups);
+}
+
+/**
+ * 試合の表示の索引: 試合 ID → JSON と、全体の照合用の値（token）。
+ * token には見る人の役割・主催者のメールアドレス・見る人自身（メールアドレスの伏せ方は本人かどうかで変わる）も入れる
+ * （伏せ方が変わると、運営画面が持つ表示も変わるため。別の人の表示の token とは一致させない）。
+ * 同じ ID が違う内容で 2 か所に出たら ambiguous（差分は使わない）
+ */
+function matchViewIndex_(view, role, event, ctx) {
+  var json = {};
+  var user = (ctx && ctx.user) || {};
+  var self = user.kind === 'google' ? 'google:' + String(user.sub || '') + ':' + String(user.email || '').toLowerCase() : String(user.label || user.kind || '');
+  var parts = [String(role || ''), String((event && event.owner_email) || ''), self];
+  var ambiguous = false;
+  eachMatchView_(view, function (m) {
+    var s = JSON.stringify(m);
+    if (json[m.id] !== undefined && json[m.id] !== s) ambiguous = true;
+    json[m.id] = s;
+    parts.push(m.id, s);
+  });
+  return { json: json, token: md5Hex_(parts.join('\n')), ambiguous: ambiguous };
+}
+
+/**
+ * 差分応答: 運営画面が持つ表示（base = 保存前の token と同じ）から変わっていない試合を { $same: 試合 ID } に置き換える。
+ * 運営画面は手元の同じ ID の試合で埋め戻す（admin.js の applyDetailDelta）。埋め戻した結果は、全体を読み直した表示と同じになる
+ */
+function compactDetail_(detail, before, after) {
+  if (before.ambiguous || after.ambiguous) return null;
+  var changed = 0;
+  eachMatchView_(detail, function (m, parent, key) {
+    if (before.json[m.id] !== undefined && before.json[m.id] === after.json[m.id]) parent[key] = { $same: m.id };
+    else changed++;
+  });
+  return { base: before.token, token: after.token, changed: changed, detail: detail };
 }
 
 /* ---------- メールアドレスの返却範囲（監査 PR-03） ---------- */
@@ -5902,8 +6035,16 @@ function actionLogin_(ctx, payload) {
   cache.put(bucket, String(count + 1), 120);
   var id = verifyGoogleIdToken_(payload.idToken);
   var issued = issueSession_({ kind: 'google', sub: id.sub, email: id.email, emailAuthoritative: id.emailAuthoritative });
-  // sub は画面に返さない（サーバーのセッションにだけ置く）
-  return { session: issued.session, expiresAt: issued.expiresAt, email: id.email };
+  // sub は画面に返さない（サーバーのセッションにだけ置く）。運営画面の保存待ちの持ち主の印には、sub から作った値（queueOwner_）を返す
+  return { session: issued.session, expiresAt: issued.expiresAt, email: id.email, queueOwner: queueOwner_(id.sub) };
+}
+
+/**
+ * 運営画面の試合結果の保存待ち（端末に残す）の持ち主の印。Google アカウントごとに不変（sub から作る）で、sub そのものは返さない。
+ * メールアドレスは別のアカウントに使い回されうるので使わない
+ */
+function queueOwner_(sub) {
+  return sub ? md5Hex_('tpoc-queue-owner\n' + sub) : '';
 }
 
 /** 店舗スタッフ: 大会と管理パスワードを確かめてセッションを発行する */
@@ -11550,7 +11691,7 @@ function handleAdminRequest_(request, startedAt) {
       throw appError_('AUTH_REQUIRED', 'Google でログインするか、管理パスワードを入力してください。');
     }
     var payload = request.payload && typeof request.payload === 'object' && !Array.isArray(request.payload) ? request.payload : {};
-    var data = spec.mutating ? runMutation_(user, action, spec, payload, request.requestId, request.auth) : runQuery_(user, spec, payload, shared);
+    var data = spec.mutating ? runMutation_(user, action, spec, payload, request.requestId, request.auth, request.respond) : runQuery_(user, spec, payload, shared);
     return { ok: true, data: data, elapsedMs: Date.now() - startedAt };
   } catch (err) {
     return errorResponse_(err, startedAt);
@@ -11677,7 +11818,19 @@ function readWriteJournal_() {
   }
 }
 
-function runMutation_(user, action, spec, payload, requestId, auth) {
+/**
+ * 差分応答に対応する操作（試合結果の保存）。運営画面が request.respond = { delta: 手元の表示の viewToken } を送ったときだけ、
+ * 応答の大会の内容を detail（全体）でなく detailDelta（変わった試合だけ）で返す。手元の表示が保存前のサーバーの内容と
+ * 違う（別の人の変更がある・token が古い）ときは、従来どおり全体を返す。respond を送らない旧版の運営画面には常に全体
+ */
+var DELTA_ACTIONS_ = { saveMatchResult: true, saveMatchResults: true };
+
+function deltaBase_(respond, action) {
+  if (!DELTA_ACTIONS_[action] || !respond || typeof respond !== 'object') return '';
+  return typeof respond.delta === 'string' && /^[0-9a-f]{32}$/.test(respond.delta) ? respond.delta : '';
+}
+
+function runMutation_(user, action, spec, payload, requestId, auth, respond) {
   if (typeof requestId !== 'string' || !REQUEST_ID_PATTERN_.test(requestId)) {
     throw appError_('BAD_REQUEST', 'requestId がありません。画面を再読み込みしてください。');
   }
@@ -11723,7 +11876,17 @@ function runMutation_(user, action, spec, payload, requestId, auth) {
         }, auth);
         ctx.user = user;
       }
-      if (spec.scope === 'event') authorizeEventPayload_(ctx, payload);
+      var targetEventId = spec.scope === 'event' ? authorizeEventPayload_(ctx, payload) : '';
+      // 差分応答: 保存前の試合の表示を覚えておく（操作は表の行をその場で書き換えるので、先に作る）
+      var base = targetEventId ? deltaBase_(respond, action) : '';
+      var beforeIndex = null;
+      if (base) {
+        var beforeBundle = collectEvent_(ctx, targetEventId);
+        beforeIndex = matchViewIndex_(buildEventView_(beforeBundle, true), eventRole_(ctx.user, beforeBundle.event, ctx), beforeBundle.event, ctx);
+        if (beforeIndex.token !== base) beforeIndex = null;
+      }
+      // 差分応答では履歴を返さないので、履歴は読まずに行を足すだけにする（03_storage.js の flushHistory_）
+      ctx.historyAppendOnly = !!beforeIndex;
       // 監査 PR-05: 作成・追加の再送は、キャッシュが消えていても、前の送信で作ったレコードを見つけて保存済みとして返す
       var mark = markKind ? requestMark_(dedupeKey) : '';
       if (mark) {
@@ -11771,7 +11934,14 @@ function runMutation_(user, action, spec, payload, requestId, auth) {
       commitContext_(ctx);
       if (result.eventId) {
         result.publication = publications[result.eventId];
-        result.detail = eventDetail_(ctx, result.eventId, reuse);
+        var delta = null;
+        if (beforeIndex && result.eventId === targetEventId) {
+          var opts = { noHistory: true };
+          var partial = eventDetail_(ctx, result.eventId, reuse, opts);
+          delta = compactDetail_(partial, beforeIndex, opts.index);
+          if (delta) result.detailDelta = delta;
+        }
+        if (!delta) result.detail = eventDetail_(ctx, result.eventId, reuse);
       }
       delete result.forceRepublish;
     }

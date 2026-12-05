@@ -642,7 +642,8 @@
       state.busy = true;
       adminCall('login', { idToken: token })
         .then(function (data) {
-          setGoogle({ session: data.session, email: data.email || '', expiresAt: data.expiresAt });
+          // owner: 運営画面の試合結果の保存待ちの持ち主の印（admin.js の queueActor と同じ。sub そのものではない）
+          setGoogle({ session: data.session, email: data.email || '', owner: data.queueOwner || '', expiresAt: data.expiresAt });
           state.notice = null;
           toast('ok', (data.email || 'Google') + ' でログインしました。');
           renderAccount();
