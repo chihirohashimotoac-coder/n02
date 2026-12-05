@@ -8124,6 +8124,11 @@ function prepareMatchResult_(ctx, payload, shared) {
     throw appError_('DATA_CONFLICT', 'この試合の選手情報が不正なため保存できません。');
   }
   var spec = matchSpec_(bundle, match);
+  // 入力したときの試合の形式（運営画面が送る。古い画面は送らない）: 段階の設定の変更では試合の版が変わらないため、
+  // 形式が変わった後に古い形式の入力（保存待ちの自動送信を含む）を別の形式として数えない
+  if (payload.spec !== undefined && !sameMatchSpec_(payload.spec, spec)) {
+    throw appError_('CONFLICT', 'この試合の形式（Best of など）が別の画面で変わりました。最新の内容を確かめてから入力し直してください。');
+  }
   var sets = spec && spec.format === 'sets';
   var note = cleanText_(payload.note, '理由', ADMIN_CONFIG.MAX_NOTE_LENGTH, { allowEmpty: true });
   var input;
@@ -8444,6 +8449,13 @@ function actionCreateSampleEvent_(ctx, payload) {
   }
   recordHistory_(ctx, 'event.sample', 'Event', eventId, eventId, null, { players: names.length, matches: matches.length, publish: publish });
   return { eventId: eventId, adminKey: created.adminKey };
+}
+
+/** 画面が入力したときの試合の形式と、今の形式が同じか */
+function sameMatchSpec_(sent, spec) {
+  if (!sent || typeof sent !== 'object' || !spec) return false;
+  if (sent.format !== spec.format || Number(sent.bestOf) !== Number(spec.bestOf)) return false;
+  return spec.format !== 'sets' || Number(sent.setBestOf) === Number(spec.setBestOf);
 }
 
 // ---- 06b_ops.js ----
