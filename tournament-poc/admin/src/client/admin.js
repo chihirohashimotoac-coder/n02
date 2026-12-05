@@ -844,10 +844,15 @@
         return false;
       }
     })();
-    var queueApi = createApi(createFetchRunner(win, config.endpoint, function () {
-      return queueAuth;
-    }), { timeouts: timeouts });
-    var queueAuth;
+    // 送るたびに（自動の送り直しも）今の画面の人を確かめる。入力した人でなくなっていたら送らない（同じ requestId のまま待つ）
+    var queueSending = null;
+    var queueRunner = createFetchRunner(win, config.endpoint, function () {
+      return queueSending ? authFor(queueSending) : null;
+    });
+    var queueApi = createApi(function (request, ok, fail) {
+      if (!queueSending || !authFor(queueSending)) return ok({ ok: false, error: { code: 'ACTOR_CHANGED', message: 'ログインが変わったため、送るのを止めました。入力した人でログインすると再開します。' } });
+      return queueRunner(request, ok, fail);
+    }, { timeouts: timeouts });
     var pumping = false;
     var mutationInFlight = false;
     var queueTimer = null;
@@ -1051,7 +1056,10 @@
       });
     }
 
-    /** 進出の確認の表示を使わせない（試合結果が変わる。読み込み中の確認の応答も捨てる） */
+    /**
+     * 進出の確認の表示を使わせない（試合結果が変わる。読み込み中の確認の応答も捨てる）。
+     * advPreviewEpoch は、この大会の試合結果が変わるたびに増える（このタブの入力・別のタブの保存待ちの変化）。削除の前のファイル保存の確かめにも使う
+     */
     var advPreviewEpoch = 0;
     function invalidateAdvPreview() {
       advPreviewEpoch++;
@@ -1271,23 +1279,25 @@
 
     function sendQueueEntry(e, uncertain) {
       var request = queueApi.prepare('saveMatchResult', e.payload, e.id);
-      queueAuth = authFor(e);
-      if (!queueAuth) {
+      if (!authFor(e)) {
         e.state = 'retry';
         if (!queueSave(e)) queueStall(e);
         return Promise.resolve();
       }
+      queueSending = e;
       mutationEpoch++; // 送る前に始めた読み込み（loadDetail）の応答で、保存の結果を上書きしない
       // 送った大会・人の画面を表示中なら、応答は変わった試合だけでよい（違っていればサーバーが全体を返す）
       if (state.detail && state.detail.viewToken && state.detail.event.id === e.eventId && queueActor() === e.actor) request.respond = { delta: state.detail.viewToken };
       return queueApi.send(request, uncertain).then(
         function (data) {
+          queueSending = null;
           mutationEpoch++;
           queueRemove(e);
           queueNoteSaved(e);
           applyQueueResult(e, data);
         },
         function (err) {
+          queueSending = null;
           mutationEpoch++;
           queueFailed(e, err);
         }
@@ -1326,11 +1336,12 @@
       var now = Date.now();
       e.tries = (e.tries || 0) + 1;
       e.message = (err && err.message) || 'エラーが発生しました。';
-      if (code === 'NOT_FOUND') {
-        // 試合がなくなった（組み合わせの作り直しなど）: 送る先がないので外す（同じ試合の後の保存待ちも）
-        toast('error', '試合が見つからなかったため、入力（' + queueSummary(e) + '）は保存していません。');
-        return queueDiscard(e, false);
+      if (code === 'ACTOR_CHANGED') {
+        e.state = 'retry';
+        if (!queueSave(e)) queueStall(e);
+        return queueRepaint(e.eventId);
       }
+      // 試合が見つからない（NOT_FOUND）も外さない: 権限が一時的に外れただけのこともある。下の「保存失敗」で残し、利用者に取り消してもらう
       var partial = code === 'UNCONFIRMED' && err.cause && err.cause.code === 'PARTIAL_WRITE';
       if (partial || code === 'PARTIAL_WRITE') {
         // 途中まで書き込まれた: 試合の行が送った内容でも、勝ち上がりなどの反映が終わっていないかもしれない。
@@ -1341,8 +1352,18 @@
         if (!queueSave(e)) queueStall(e);
         return queueRepaint(e.eventId);
       }
+      var cause = code === 'UNCONFIRMED' && err.cause ? err.cause.code : '';
+      if (cause === 'CONFLICT' || cause === 'ALREADY_FINAL') {
+        // 同じ requestId で送り直したが、サーバーはこの要求を実行した記録を持たず、試合の版は変わっていた:
+        // 別の人の変更（同じ点数でも）か、この端末の保存か確かめられない。保存済みとはせず、同じ試合の後の保存待ちも止める
+        e.state = 'conflict';
+        e.message = '保存できたか確認できないうちに、サーバーの内容が変わりました。表示されている最新の内容を確かめてから、入力し直すか取り消してください。';
+        if (!queueSave(e)) queueStall(e);
+        if (state.detail && state.detail.event.id === e.eventId) loadDetail(e.eventId, true);
+        return;
+      }
       if (code === 'UNCONFIRMED') {
-        // 結果が分からない: 自動ではサーバーの内容との照合で確かめる（同じ requestId のまま）
+        // 結果が分からない: 同じ requestId で送り直して確かめる（サーバーは実行済みなら保存済みと返す）
         e.state = 'unconfirmed';
         e.nextAt = now + Math.min(60000, 3000 * e.tries);
       } else if (AUTH_ERRORS[code]) {
@@ -1365,93 +1386,24 @@
       } else queueRepaint(e.eventId);
     }
 
-    /** サーバーの試合が、この保存待ちの内容になっているか（送ったときの版より進んでいて、全部の値が同じ） */
-    function normText(v) {
-      return String(v === null || v === undefined ? '' : v).normalize('NFC').replace(/\s+/g, ' ').trim();
-    }
-
-    function queueSavedOnServer(sm, e) {
-      var p = e.payload;
-      if (!sm || !(sm.rev > e.rev) || sm.storedStatus !== p.status || (sm.resultType || '') !== (p.resultType || '')) return false;
-      if (e.p1Id !== undefined && ((sm.p1 && sm.p1.id) || '') + '|' + ((sm.p2 && sm.p2.id) || '') !== e.p1Id + '|' + e.p2Id) return false;
-      if (p.resultType) {
-        var w = p.winnerSide === 1 ? sm.p1.id : sm.p2.id;
-        if (sm.winnerId !== w || normText(sm.resultNote) !== normText(p.note)) return false;
-        if (p.resultType === 'walkover') return true;
-      }
-      if (numOrNull(sm.storedP1Legs) !== numOrNull(p.p1Legs) || numOrNull(sm.storedP2Legs) !== numOrNull(p.p2Legs)) return false;
-      if (p.p1Sets !== undefined && (numOrNull(sm.storedP1Sets) !== numOrNull(p.p1Sets) || numOrNull(sm.storedP2Sets) !== numOrNull(p.p2Sets))) return false;
-      return true;
-    }
-
-    function findMatchIn(detail, matchId) {
-      var found = null;
-      detail.stages.some(function (st) {
-        return stageSections(st).some(function (sec) {
-          return sec.matches.some(function (m) {
-            if (m.id === matchId) found = m;
-            return !!found;
-          });
-        });
-      });
-      return found;
-    }
-
     /**
-     * 結果が分からない保存待ちを確かめる: 大会の最新の内容を読み、
-     * その内容になっていれば保存済み / 版が送ったときのまま（保存されていない）なら同じ requestId で送り直す /
-     * 別の内容に変わっていれば「競合」（別の人の変更を上書きしない。利用者に確かめてもらう）
+     * 結果が分からない保存待ち（送っていたタブが閉じた・応答が届かなかった）を確かめる: 同じ requestId で送り直す。
+     * サーバーは実行済みなら保存済みと返し、途中で止まっていれば PARTIAL_WRITE を返す。試合の行がこの入力と同じでも
+     * 保存済みとはしない（別の人が同じ点数を保存した・途中で止まった書き込みと区別できないため）
      */
     function verifyQueue(pick) {
-      queueAuth = authFor(pick);
-      return queueApi.query('eventDetail', { eventId: pick.eventId }).then(
-        function (detail) {
-          mutationEpoch++;
-          var sm = findMatchIn(detail, pick.matchId);
-          var here = state.detail && state.detail.event.id === pick.eventId && queueActor() === pick.actor;
-          if (queueSavedOnServer(sm, pick)) {
-            queueRemove(pick);
-            queueNoteSaved(pick);
-          } else if (!sm || sm.rev !== pick.rev) {
-            pick.state = 'conflict';
-            pick.message = '保存できたか確認できないうちに、サーバーの内容が変わりました。表示されている最新の内容を確かめてから、入力し直してください。';
-            if (!queueSave(pick)) queueStall(pick);
-          } else if ((pick.tries || 0) > AUTO_RETRY_LIMIT) {
-            // 何度送っても分からない: 自動では送らず、利用者に選んでもらう
-            pick.state = 'unconfirmed';
-            pick.manual = true;
-            pick.message = pick.message || '保存できたか確認できませんでした。';
-            if (!queueSave(pick)) queueStall(pick);
-          } else {
-            // 保存されていない: 前と同じ要求（同じ requestId）で送り直す（サーバーが二重実行を防ぐ）
-            pick.state = 'sending';
-            var written = queueSave(pick);
-            if (here) {
-              setDetail(detail);
-              renderBackground();
-            }
-            if (!written) return queueStall(pick);
-            return sendQueueEntry(pick, true);
-          }
-          if (here) {
-            setDetail(detail);
-            renderBackground();
-          }
-        },
-        function (err) {
-          if (AUTH_ERRORS[err && err.code]) return queueFailed(pick, err);
-          pick.state = 'unconfirmed';
-          pick.tries = (pick.tries || 0) + 1;
-          pick.nextAt = Date.now() + Math.min(60000, 3000 * pick.tries);
-          // 照合の読み込みも失敗し続ける（通信がつながっていない）: 自動ではやめて利用者に任せる（ほかの操作を待たせ続けない）
-          if (pick.tries > AUTO_RETRY_LIMIT) {
-            pick.manual = true;
-            pick.message = pick.message || '保存できたか確認できませんでした。通信を確かめてから、もう一度送ってください。';
-          }
-          if (!queueSave(pick)) queueStall(pick);
-          queueRepaint(pick.eventId);
-        }
-      );
+      if ((pick.tries || 0) > AUTO_RETRY_LIMIT) {
+        // 何度送っても分からない: 自動では送らず、利用者に選んでもらう（ほかの操作を待たせ続けない）
+        pick.state = 'unconfirmed';
+        pick.manual = true;
+        pick.message = pick.message || '保存できたか確認できませんでした。通信を確かめてから、もう一度送ってください。';
+        if (!queueSave(pick)) queueStall(pick);
+        queueRepaint(pick.eventId);
+        return Promise.resolve();
+      }
+      pick.state = 'sending';
+      if (!queueSave(pick)) return Promise.resolve(queueStall(pick));
+      return sendQueueEntry(pick, true);
     }
 
     /**
@@ -2306,12 +2258,17 @@
         return Promise.resolve();
       }
       var actor = actorKey();
-      if (bootFlight && bootFlight.actor === actor) return bootFlight.promise;
-      var flight = { actor: actor };
+      // Google のログインはセッションごとに分ける（メールアドレスが同じ別のアカウントに、前のアカウントの応答を使わない）
+      var session = function () {
+        return state.google ? String(state.google.session || '') : '';
+      };
+      var flightKey = actor + '\n' + session();
+      if (bootFlight && bootFlight.key === flightKey) return bootFlight.promise;
+      var flight = { key: flightKey };
       var done = function () {
         if (bootFlight === flight) bootFlight = null;
         // 読み込み中にログインが変わった: 前の人の一覧で今の画面を書き換えない
-        return actorKey() === actor;
+        return actorKey() + '\n' + session() === flightKey;
       };
       flight.promise = api
         .query('bootstrap')
@@ -2643,8 +2600,26 @@
     /* ---------- 描画 ---------- */
 
     var KEEP_MATCH = '[id^="sp-"],[id^="sch-"]';
-    var KEEP_ALL = 'input[id],select[id],textarea[id]';
+    var KEEP_ALL = 'input,select,textarea';
     var renderKeepAll = false;
+
+    /**
+     * 描き直しの前後で同じ欄を見つける印: id。id のない欄は、欄の名前（aria-label・placeholder・囲む label の文字）と
+     * 同じ名前の欄の中の順番（名前のない欄は残さない）。count は名前ごとの欄の数
+     */
+    function controlKeys(nodes) {
+      var count = {};
+      var keys = nodes.map(function (n) {
+        if (n.id) return n.id;
+        var lab = n.closest ? n.closest('label') : null;
+        var name = n.getAttribute('aria-label') || n.getAttribute('placeholder') || (lab ? lab.textContent : '');
+        if (!name) return '';
+        var k = '~' + n.tagName + '|' + (n.type || '') + '|' + name;
+        count[k] = (count[k] || 0) + 1;
+        return k + '|' + count[k];
+      });
+      return { keys: keys, count: count };
+    }
 
     function controlValue(n) {
       if (n.type === 'file' || n.type === 'password') return null;
@@ -2664,12 +2639,12 @@
     }
 
     function render() {
-      // 描き直しで入力中の欄のフォーカスが外れないよう、id のある要素は描き直し後に戻す
-      var activeNode = doc.activeElement && doc.activeElement.id && root.contains(doc.activeElement) ? doc.activeElement : null;
-      var active = activeNode ? activeNode.id : '';
+      // 描き直しで入力中の欄のフォーカスが外れないよう、入力中の欄は描き直し後に戻す（ふつうの描き直しは id のある欄だけ）
+      var focused = doc.activeElement && root.contains(doc.activeElement) ? doc.activeElement : null;
+      var active = focused && focused.id ? focused.id : '';
       var caret = null;
       try {
-        if (activeNode && typeof activeNode.selectionStart === 'number') caret = [activeNode.selectionStart, activeNode.selectionEnd];
+        if (focused && typeof focused.selectionStart === 'number') caret = [focused.selectionStart, focused.selectionEnd];
       } catch (e) {
         caret = null;
       }
@@ -2680,16 +2655,28 @@
       var keepAll = renderKeepAll;
       renderKeepAll = false;
       var kept = {};
-      Array.prototype.forEach.call(root.querySelectorAll(keepAll ? KEEP_ALL : KEEP_MATCH), function (n) {
+      var beforeNodes = Array.prototype.slice.call(root.querySelectorAll(keepAll ? KEEP_ALL : KEEP_MATCH));
+      var before = controlKeys(beforeNodes);
+      beforeNodes.forEach(function (n, i) {
+        var key = before.keys[i];
+        if (!key) return;
+        if (keepAll && n === focused) active = key;
         var v = controlValue(n);
-        if (typeof n.tpocBase === 'string' && v !== null && v !== n.tpocBase) kept[n.id] = { value: v, base: n.tpocBase, rev: controlRev(n) };
+        if (typeof n.tpocBase === 'string' && v !== null && v !== n.tpocBase) kept[key] = { value: v, base: n.tpocBase, rev: controlRev(n) };
       });
       renderInner();
       if (queueStore) pumpQueue();
-      Array.prototype.forEach.call(root.querySelectorAll(KEEP_ALL), function (n) {
+      var afterNodes = Array.prototype.slice.call(root.querySelectorAll(KEEP_ALL));
+      var after = controlKeys(afterNodes);
+      var activeNode = null;
+      afterNodes.forEach(function (n, i) {
+        var key = after.keys[i];
+        // 名前で見つける欄は、同じ名前の欄の数が描き直しの前後で同じときだけ（並びが変わった欄に入れない）
+        if (key && key.charAt(0) === '~' && before.count[key.replace(/\|\d+$/, '')] !== after.count[key.replace(/\|\d+$/, '')]) key = '';
+        if (key && key === active) activeNode = n;
         var v = controlValue(n);
         if (v === null) return;
-        var k = kept[n.id];
+        var k = key ? kept[key] : null;
         if (k && v === k.base && controlRev(n) === k.rev) {
           if (n.type === 'checkbox' || n.type === 'radio') n.checked = k.value === '1';
           else n.value = k.value;
@@ -2710,7 +2697,7 @@
         }
       }
       if (active) {
-        var again = doc.getElementById(active);
+        var again = activeNode || doc.getElementById(active);
         if (again && !again.disabled) {
           again.focus();
           try {
@@ -5689,7 +5676,7 @@
             })));
           });
           panel.appendChild(el('div', { className: 'btn-row' }, [
-            el('button', { className: 'btn btn--primary', type: 'button', 'data-mut': true, text: 'この内容で順位を確定して進出させる', onClick: function () { if (queuePending(d.event.id)) { invalidateAdvPreview(); render(); return; } mutate('confirmAdvancement', { eventId: d.event.id, stageId: st.id }, function (r) { return r.advanced + ' 名が進出しました。'; }).then(function () { state.ui.advPreview = null; render(); }); } }),
+            el('button', { className: 'btn btn--primary', type: 'button', 'data-mut': true, text: 'この内容で順位を確定して進出させる', onClick: function () { if (!state.ui.advPreview) { toast('error', '確認の後に試合結果が変わりました。もう一度「進出を確認」を押してください。'); render(); return; } if (queuePending(d.event.id)) { invalidateAdvPreview(); render(); return; } mutate('confirmAdvancement', { eventId: d.event.id, stageId: st.id }, function (r) { return r.advanced + ' 名が進出しました。'; }).then(function () { state.ui.advPreview = null; render(); }); } }),
             el('button', { className: 'btn btn--ghost', type: 'button', text: 'やめる', onClick: function () { state.ui.advPreview = null; render(); } }),
           ]));
         }
@@ -6290,15 +6277,18 @@
       confirmName.addEventListener('input', sync);
       skipSave.addEventListener('change', sync);
       var exportedToken = '';
+      var exportedEpoch = -1;
       saveButton.addEventListener('click', function () {
         // 保存待ちの試合結果があるうちに保存したファイルには、その結果が入らない
         if (queuePending(ev.id)) return;
         saveButton.disabled = true;
         var token = state.detail && state.detail.event.id === ev.id ? state.detail.viewToken || '' : '';
+        var epoch = advPreviewEpoch;
         api
           .query('exportEvent', { eventId: ev.id })
           .then(function (data) {
             exportedToken = token;
+            exportedEpoch = epoch;
             var day = String(data.exportedAt || '').slice(0, 10).replace(/-/g, '');
             saveFile(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), 'n02-tournament-' + ev.id + '-' + day + '.json');
             exported = true;
@@ -6314,7 +6304,8 @@
       deleteButton.addEventListener('click', function () {
         if (queuePending(ev.id)) return;
         // ファイルに保存した後に試合結果が変わった（この画面で分かる範囲）: 保存し直してもらう
-        if (exported && !skipSave.checked && state.detail && state.detail.event.id === ev.id && exportedToken !== (state.detail.viewToken || '')) {
+        // 別のタブの保存は、この画面の内容（viewToken）を読み直す前でも advPreviewEpoch で分かる
+        if (exported && !skipSave.checked && ((state.detail && state.detail.event.id === ev.id && exportedToken !== (state.detail.viewToken || '')) || exportedEpoch !== advPreviewEpoch)) {
           exported = false;
           saveButton.textContent = '① 大会のデータを保存（JSON ファイル）';
           sync();
