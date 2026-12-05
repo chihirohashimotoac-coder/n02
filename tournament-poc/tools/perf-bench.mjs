@@ -132,15 +132,21 @@ function measure(label, n, fn) {
   const reads = [];
   const writes = [];
   const sizes = [];
+  const cells = [];
+  const chars = [];
   for (const k of Object.keys(prof)) delete prof[k];
   for (let i = 0; i < n; i++) {
     const r0 = p.store.stats.reads;
     const w0 = p.store.stats.writes;
+    const c0 = p.store.stats.cellsRead || 0;
+    const ch0 = p.store.stats.charsRead || 0;
     const t = performance.now();
     const res = fn(i);
     times.push(performance.now() - t);
     reads.push(p.store.stats.reads - r0);
     writes.push(p.store.stats.writes - w0);
+    cells.push((p.store.stats.cellsRead || 0) - c0);
+    chars.push((p.store.stats.charsRead || 0) - ch0);
     if (!res.ok) throw new Error(`${label}: ${res.error.code} ${res.error.message}`);
     sizes.push(JSON.stringify(res).length);
     if (i === 0 || i === n - 1) {
@@ -151,7 +157,7 @@ function measure(label, n, fn) {
   }
   const phases = {};
   for (const [k, v] of Object.entries(prof)) phases[k] = { callsPerOp: +(v.calls / n).toFixed(2), msPerOp: +(v.ms / n).toFixed(2) };
-  results[label] = { ms: stats(times), sheetReadsPerOp: reads.reduce((a, b) => a + b, 0) / n, sheetWritesPerOp: writes.reduce((a, b) => a + b, 0) / n, responseChars: Math.round(sizes.reduce((a, b) => a + b, 0) / n), phases };
+  results[label] = { ms: stats(times), sheetReadsPerOp: reads.reduce((a, b) => a + b, 0) / n, sheetWritesPerOp: writes.reduce((a, b) => a + b, 0) / n, cellsReadPerOp: Math.round(cells.reduce((a, b) => a + b, 0) / n), charsReadPerOp: Math.round(chars.reduce((a, b) => a + b, 0) / n), responseChars: Math.round(sizes.reduce((a, b) => a + b, 0) / n), phases };
 }
 
 measure('myEvents (Alice 25 events, 37 total)', reps, () => p.call('myEvents', {}, { auth: alice }));

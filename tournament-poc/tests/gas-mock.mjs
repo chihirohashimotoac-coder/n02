@@ -43,11 +43,13 @@ class FakeRange {
   getValues() {
     const s = this.sheet;
     s.book.store.stats.reads++;
+    s.book.store.stats.cellsRead += this.numRows * this.numCols;
     const out = [];
     for (let r = 0; r < this.numRows; r++) {
       const line = [];
       for (let c = 0; c < this.numCols; c++) {
         const v = s.cell(this.row + r, this.col + c);
+        if (typeof v === 'string') s.book.store.stats.charsRead += v.length;
         line.push(v instanceof Date ? new Date(v.getTime()) : v);
       }
       out.push(line);
@@ -65,6 +67,7 @@ class FakeRange {
       if (!Array.isArray(line) || line.length !== this.numCols) throw new Error('column count mismatch');
     });
     s.book.store.stats.writes++;
+    s.book.store.stats.cellsWritten += this.numRows * this.numCols;
     values.forEach((line, r) =>
       line.forEach((v, c) => {
         if (v !== null && typeof v === 'object' && !(v instanceof Date)) throw new Error('invalid cell value');
@@ -213,7 +216,7 @@ class FakeSpreadsheet {
 export function createStore() {
   const store = {
     books: new Map(),
-    stats: { reads: 0, writes: 0, opens: 0 },
+    stats: { reads: 0, writes: 0, opens: 0, cellsRead: 0, cellsWritten: 0, charsRead: 0 },
     failOpen: false,
     failWrites: false,
     defaultMaxRows: 1000,
