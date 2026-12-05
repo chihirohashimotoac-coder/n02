@@ -251,6 +251,47 @@ test('保存待ちがある間のほかの書き込み（予定の保存）は�
   expect(log).toEqual(['send:saveMatchResult', 'done:saveMatchResult', 'send:setSchedule', 'done:setSchedule']);
 });
 
+test('オフラインで保存待ちがあるときのほかの書き込みは、待たせ続けずに理由を出す。つながれば保存する', async ({ page, context, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const { ids, card } = await openGroupD(page, request, sample);
+  await context.setOffline(true);
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('0');
+  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(page.locator('#busy-indicator')).toHaveText('保存待ち 1 件');
+  await card(1).getByRole('button', { name: '予定・延期' }).click();
+  await card(1).getByLabel('ボード').fill('3');
+  await card(1).getByRole('button', { name: '予定を保存' }).click();
+  await expect(page.locator('#toast .toast', { hasText: '通信がつながっていないため' })).toBeVisible();
+  // 画面は止まらない（ほかの試合の結果を入力できる）
+  await expect(card(2).getByRole('button', { name: '確定', exact: true })).toBeEnabled();
+  await context.setOffline(false);
+  await waitSaved(page);
+  expect((await serverMatch(request, sample, ids[0])).status).toBe('final');
+});
+
+test('つながっているのに通信が失敗し続ける: 照合を 3 回まで試して利用者の操作待ちにし、ほかの書き込みを待たせ続けない', async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  let down = false;
+  await page.route(ADMIN_ENDPOINT, async (route) => (down ? route.abort('failed') : route.fallback()));
+  down = true;
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('1');
+  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(card(0).getByRole('alert')).toContainText('3-1・確定済み', { timeout: 90_000 });
+  await expect(card(0).locator('.status')).toHaveText('確定（保存結果未確認）');
+  await expect(page.locator('#busy-indicator')).toHaveText('保存できていない結果 1 件');
+  // 通信が戻ったら、利用者が同じ操作として送り直せる
+  down = false;
+  await card(0).getByRole('button', { name: '同じ操作としてもう一度送る' }).click();
+  await waitSaved(page);
+  await expect(card(0).locator('.status')).toHaveText('確定済み');
+});
+
 test('遅れて届いた保存の応答で、その間に入力していた別の試合の入力を消さない', async ({ page, request }) => {
   const sample = await publishedSample(request);
   await routeAppsScript(page, request);

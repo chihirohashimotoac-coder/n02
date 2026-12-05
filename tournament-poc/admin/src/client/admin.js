@@ -727,6 +727,12 @@
       if (state.busy) return Promise.resolve(null);
       // 試合結果の保存待ち（下の保存キュー）がある大会の操作: 結果を保存し終えてから送る（未保存の結果を前提にした操作をさせない）
       var qEvent = state.eventId;
+      if (qEvent && queueActive(qEvent) && win.navigator && win.navigator.onLine === false) {
+        // オフラインの間は保存待ちを送れない（つながるまで待たせ続けない）
+        toast('error', '通信がつながっていないため、試合結果の保存待ちを送れていません。つながってから、もう一度操作してください。');
+        if (section) sectionFailed(section, { message: '通信がつながってから、もう一度保存してください。' });
+        return Promise.resolve(null);
+      }
       if (qEvent && queueActive(qEvent)) {
         setBusy(true);
         var indicator = doc.getElementById('busy-indicator');
@@ -1003,18 +1009,8 @@
       var mine = queueFor(eventId).filter(function (e) {
         return e.matchId === m.id;
       });
+      // 同じ試合の保存待ちが残っていれば、その後に送る（置き換えない: 別のタブが送り始めた内容と取り違えないため）
       var last = mine[mine.length - 1];
-      // まだ送っていない同じ試合の保存待ちは、新しい内容で置き換える（送る順を保つ）
-      if (last && last.state === 'queued' && !last.unit && !last.after && !last.batch && !batch) {
-        last.payload = Object.assign({}, payload, { rev: last.rev });
-        last.okMessage = typeof okMessage === 'string' ? okMessage : '';
-        last.message = '';
-        if (!queueSave(last)) return queueWriteFailed(m, payload, okMessage, cleanup);
-        queueMine[last.id] = true;
-        if (cleanup) cleanup();
-        if (!quiet) afterEnqueue();
-        return Promise.resolve(true);
-      }
       var id = newRequestId();
       var e = {
         v: 1,
@@ -1231,7 +1227,7 @@
         });
         return Promise.resolve();
       }
-      var epoch = ++mutationEpoch;
+      mutationEpoch++; // 送る前に始めた読み込み（loadDetail）の応答で、保存の結果を上書きしない
       // 送った大会・人の画面を表示中なら、応答は変わった試合だけでよい（違っていればサーバーが全体を返す）
       if (state.detail && state.detail.viewToken && state.detail.event.id === head.eventId && actorKey() === head.actor) request.respond = { delta: state.detail.viewToken };
       else delete request.respond;
@@ -1241,7 +1237,7 @@
           unit.forEach(queueRemove);
           queueWrite(QUEUE_UNIT_PREFIX + request.requestId, null);
           unit.forEach(queueNoteSaved);
-          applyQueueResult(head, data, epoch);
+          applyQueueResult(head, data);
         },
         function (err) {
           mutationEpoch++;
@@ -1251,7 +1247,7 @@
     }
 
     /** 保存済みの応答: 送った大会・人の画面のままなら、サーバーの内容を反映する（保存待ちの表示は消さない。重ね直す） */
-    function applyQueueResult(head, data, epoch) {
+    function applyQueueResult(head, data) {
       var here = state.detail && state.detail.event.id === head.eventId && actorKey() === head.actor;
       if (data && data.publication && data.publication.failed) warnPublication(data);
       if (!here) return;
@@ -1272,6 +1268,11 @@
 
     var AUTO_RETRY_LIMIT = 3;
 
+    /** 保存待ちの状態が変わった: 開いている大会なら試合の印・案内を描き直す */
+    function queueRepaint(eventId) {
+      if (state.detail && state.detail.event.id === eventId) render();
+    }
+
     function queueFailed(unit, request, err) {
       var code = err && err.code;
       var now = Date.now();
@@ -1284,6 +1285,7 @@
           e.message = err.message;
           queueSave(e);
         });
+        queueRepaint(unit[0].eventId);
         return;
       }
       if (AUTH_ERRORS[code]) {
@@ -1305,6 +1307,7 @@
           if (e.tries > AUTO_RETRY_LIMIT + 2) e.manual = true;
           queueSave(e);
         });
+        queueRepaint(unit[0].eventId);
         return;
       }
       if (unit[0].batch) {
@@ -1433,7 +1436,13 @@
           pick.state = 'unconfirmed';
           pick.tries = (pick.tries || 0) + 1;
           pick.nextAt = Date.now() + Math.min(60000, 3000 * pick.tries);
+          // 照合の読み込みも失敗し続ける（通信がつながっていない）: 自動ではやめて利用者に任せる（ほかの操作を待たせ続けない）
+          if (pick.tries > AUTO_RETRY_LIMIT) {
+            pick.manual = true;
+            pick.message = pick.message || '保存できたか確認できませんでした。通信を確かめてから、もう一度送ってください。';
+          }
           queueSave(pick);
+          queueRepaint(pick.eventId);
         }
       );
     }
