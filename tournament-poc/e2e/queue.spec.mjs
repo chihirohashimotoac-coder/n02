@@ -515,6 +515,37 @@ test('取り消した保存待ちの後に続く保存待ちは送らない（�
   await expect(card(0).getByRole('alert').getByRole('button', { name: 'この入力を取り消す' })).toBeVisible();
 });
 
+test('取り消した保存待ちの後の仮の版で入れた下書きは、別の人の結果の版と同じ数でも、そのまま送らず確かめてもらう', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const seen = await interceptSaves(page, request, async ({ pass }) => {
+    await gate;
+    await pass();
+  });
+  const { ids, card } = await openGroupD(page, request, sample);
+  await card(2).locator('input').nth(0).fill('1');
+  await card(2).locator('input').nth(1).fill('0');
+  await card(2).getByRole('button', { name: '進行中として保存' }).click();
+  await expect.poll(() => seen.length).toBe(1);
+  // 保存待ちの後の仮の版の欄に、続けて 2-0 を入れかける（まだ押さない）
+  await card(2).locator('input').nth(0).fill('2');
+  // その間に別の人が同じ試合を 0-1（進行中）で保存する（サーバーの版は仮の版と同じ数になる）
+  expect((await adminCall(request, 'saveMatchResult', { ...seen[0].payload, p1Legs: 0, p2Legs: 1 }, sample.auth)).ok).toBe(true);
+  release();
+  const alert = card(2).getByRole('alert');
+  await expect(alert).toContainText('1-0・進行中');
+  await alert.getByRole('button', { name: 'この入力を取り消す' }).click();
+  await expect(card(2).getByRole('alert')).toContainText('その後にこの試合の結果が変わっています');
+  await card(2).getByRole('button', { name: '進行中として保存' }).click();
+  await expect(page.locator('#toast')).toContainText('取り消した保存待ちの後の版');
+  await delay(1000);
+  expect(seen.length).toBe(1);
+  const s = await serverMatch(request, sample, ids[2]);
+  expect([s.p1.legs, s.p2.legs]).toEqual([0, 1]);
+});
+
 test('確定済みの試合の訂正が拒まれた: 「入力し直す」で訂正の欄を開いたまま入力を戻す（入力を消さない）', async ({ page, request }) => {
   const sample = await publishedSample(request);
   await routeAppsScript(page, request);

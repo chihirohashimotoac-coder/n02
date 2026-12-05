@@ -709,6 +709,7 @@
                     toast('error', 'この操作をした画面（大会）に戻ってから送ってください。');
                     return;
                   }
+                  if (resendBlocked(action)) return;
                   close();
                   runMutation(action, function () {
                     return err.resend();
@@ -721,6 +722,23 @@
       );
       noticeBox.appendChild(box);
       if (viewKey() === sentFrom) reloadCurrent();
+    }
+
+    /**
+     * 結果が分からなかった操作を同じ requestId で送り直す前に: 試合結果を前提にする操作は、保存待ちがあれば送らない
+     * （待たない）。次期の照合は前期の保存待ちと、表示中の内容を読んだ後の保存も確かめる。止めたときは案内と requestId を残す
+     */
+    var RESULT_DEPENDENT = { confirmAdvancement: true, deleteEvent: true, reconcileNextSeason: true };
+    function resendBlocked(action) {
+      if (!RESULT_DEPENDENT[action] || !state.eventId) return false;
+      if (queuePending(state.eventId)) return true;
+      if (action !== 'reconcileNextSeason') return false;
+      var prev = state.detail && state.detail.season ? state.detail.season.prevEventId : '';
+      if (prev && queuePending(prev)) return true;
+      if (state.detailSavedEpoch === queueSavedEpoch) return false;
+      toast('error', '試合結果が保存されたため、前期の結果との違いを読み直します。確かめてから、もう一度送ってください。');
+      loadDetail(state.eventId, true);
+      return true;
     }
 
     /** 今の画面の内容を読み直す（大会を開いていれば詳細、そうでなければ一覧） */
@@ -964,6 +982,18 @@
         : [];
     }
 
+    /** 下書きの持ち主（保存待ちの持ち主と同じ。保存待ちを使わないログインは画面の人） */
+    function draftOwner() {
+      return queueActor() || actorKey();
+    }
+
+    /** 取り消した保存待ちの後の仮の版で入れた下書き: 送る前に確かめてもらう印を付ける */
+    function markDraftsStale(id) {
+      Object.keys(state.drafts).forEach(function (k) {
+        if (state.drafts[k] && state.drafts[k].basedOn === id) state.drafts[k].staleBase = true;
+      });
+    }
+
     /** 前の保存待ちを取り消した（保存していない） */
     function queueGone(id) {
       try {
@@ -1130,6 +1160,15 @@
      * 戻り値: Promise（キュー: すぐ true / 従来の保存: mutate の結果）
      */
     function saveResult(m, payload, okMessage, cleanup) {
+      var dr = state.drafts[m.id];
+      if (dr && dr.staleBase) {
+        // 取り消した保存待ちの後の版で入れた入力: 1 回止めて、今の結果を確かめてから押し直してもらう
+        dr.staleBase = false;
+        dr.basedOn = '';
+        toast('error', 'この入力は、取り消した保存待ちの後の版で入れたものです。今の結果と対戦者を確かめてから、もう一度押してください。');
+        if (state.detail) loadDetail(state.detail.event.id, true);
+        return Promise.resolve(false);
+      }
       // 進出の確認の表示は、結果を変えたら作り直してもらう（確認した内容と違う進出にしない）
       invalidateAdvPreview();
       if (state.detail && queueStore && queueActor()) {
@@ -1349,6 +1388,7 @@
       mutationEpoch++; // 送る前に始めた読み込み（loadDetail）の応答で、保存の結果を上書きしない
       // 送った大会・人の画面を表示中なら、応答は変わった試合だけでよい（違っていればサーバーが全体を返す）
       if (state.detail && state.detail.viewToken && state.detail.event.id === e.eventId && queueActor() === e.actor) request.respond = { delta: state.detail.viewToken };
+      var sentVersion = detailVersion;
       return queueApi.send(request, uncertain).then(
         function (data) {
           queueSending = null;
@@ -1356,7 +1396,7 @@
           queueSavedEpoch++;
           queueRemove(e);
           queueNoteSaved(e);
-          applyQueueResult(e, data);
+          applyQueueResult(e, data, sentVersion);
         },
         function (err) {
           queueSending = null;
@@ -1367,10 +1407,15 @@
     }
 
     /** 保存済みの応答: 送った大会・人の画面のままなら、サーバーの内容を反映する（保存待ちの表示は消さない。重ね直す） */
-    function applyQueueResult(head, data) {
+    function applyQueueResult(head, data, sentVersion) {
       var here = state.detail && state.detail.event.id === head.eventId && queueActor() === head.actor;
       if (data && data.publication && data.publication.failed) warnPublication(data);
       if (!here) return;
+      // 送った後に表示の内容が新しく置き換わった: 古いかもしれない応答の内容は当てず、読み直す
+      if (sentVersion !== detailVersion) {
+        loadDetail(head.eventId, true);
+        return;
+      }
       if (data && data.detail) {
         setDetail(data.detail);
         renderBackground();
@@ -1486,6 +1531,7 @@
         delete queueMine[x.id];
         // 後に続く保存待ち（別のタブで同時に入れたものを含む）に「保存できた」と取り違えさせない印を先に残す
         queueWrite(QUEUE_GONE_PREFIX + x.id, String(Date.now()));
+        markDraftsStale(x.id);
         // 別のタブに「保存できた」と取り違えさせないよう、外す前に印を付ける
         x.state = 'discarded';
         queueSave(x);
@@ -1505,7 +1551,7 @@
           state.specialDraft[x.matchId] = { actor: x.actor, rev: x.rev, type: p.resultType, winner: String(p.winnerSide || 1), note: p.note || '', l1: str(p.p1Legs), l2: str(p.p2Legs) };
         } else {
           state.editing[x.matchId] = true; // 確定済みの試合の訂正なら、訂正の欄を開く（閉じた欄では下書きが捨てられる）
-          state.drafts[x.matchId] = { actor: x.actor, rev: x.rev, fromQueue: true, p1: str(sets ? p.p1Sets : p.p1Legs), p2: str(sets ? p.p2Sets : p.p2Legs), l1: sets ? str(p.p1Legs) : '', l2: sets ? str(p.p2Legs) : '' };
+          state.drafts[x.matchId] = { actor: draftOwner(), rev: x.rev, fromQueue: true, p1: str(sets ? p.p1Sets : p.p1Legs), p2: str(sets ? p.p2Sets : p.p2Legs), l1: sets ? str(p.p1Legs) : '', l2: sets ? str(p.p2Legs) : '' };
         }
       }
       paintQueue();
@@ -1537,6 +1583,8 @@
           }
         };
         var entry = parse(ev.newValue) || parse(ev.oldValue);
+        // 別のタブで取り消された保存待ちの後の仮の版で入れた下書きにも印を付ける
+        if (entry && entry.state === 'discarded') markDraftsStale(entry.id);
         var here = !!(entry && state.detail && entry.eventId === state.detail.event.id);
         // この大会の試合結果が変わる: 出ていた進出の確認は使わせない（確認した内容と違う進出にしない）
         if (here) invalidateAdvPreview();
@@ -1847,7 +1895,9 @@
     }
 
     /** savedEpoch: この内容を読み始めたときの queueSavedEpoch（省略時は今。保存の応答の内容は保存の後） */
+    var detailVersion = 0; // 表示中の内容が置き換わるたびに増える
     function setDetail(detail, savedEpoch) {
+      detailVersion++;
       state.detail = detail;
       state.detailSavedEpoch = savedEpoch === undefined ? queueSavedEpoch : savedEpoch;
       state.detailAt = Date.now();
@@ -2416,8 +2466,9 @@
     /** 大会の内容を読む。同じ人・同じ大会の読み込みが重なったら 1 回にまとめる（保存をまたいでは使い回さない） */
     function fetchDetail(eventId) {
       var key = actorKey() + '|' + eventId;
-      if (detailFlight && detailFlight.key === key && detailFlight.epoch === mutationEpoch) return detailFlight.promise;
-      var flight = { key: key, epoch: mutationEpoch };
+      // 使い回すのは、保存待ちの保存をまたがないときだけ（読み始めた時点を表示の内容に付けるため）
+      if (detailFlight && detailFlight.key === key && detailFlight.epoch === mutationEpoch && detailFlight.savedAt === queueSavedEpoch) return detailFlight.promise;
+      var flight = { key: key, epoch: mutationEpoch, savedAt: queueSavedEpoch };
       var clear = function () {
         if (detailFlight === flight) detailFlight = null;
       };
@@ -4074,7 +4125,7 @@
       var out = [];
       withQueue(stageMatches(st), state.detail.event.id).forEach(function (m) {
         var dr = state.drafts[m.id];
-        if (!dr || dr.rev !== m.rev || m.storedStatus === 'final' || m.queued || m.status === 'pending' || m.status === 'bye' || m.status === 'void' || state.editing[m.id]) return;
+        if (!dr || dr.actor !== draftOwner() || dr.staleBase || dr.rev !== m.rev || m.storedStatus === 'final' || m.queued || m.status === 'pending' || m.status === 'bye' || m.status === 'void' || state.editing[m.id]) return;
         var spec = m.spec || { format: 'legs', bestOf: m.bestOf };
         if (spec.format === 'fixed') {
           if (checkFixed('final', dr.p1.trim(), dr.p2.trim(), spec.bestOf)) return;
@@ -4311,13 +4362,14 @@
       }
       var need = fixed ? spec.bestOf : legsToWin(spec.bestOf);
       var draft = state.drafts[m.id];
-      // 戻した入力は、入力した人のログインのときだけ出す（ログインが変わったら捨てる）
-      if (draft && draft.fromQueue && draft.actor !== queueActor()) {
+      // 下書きは、入力した人のログインのときだけ出す（ログインが変わったら捨てる）
+      if (draft && draft.actor !== draftOwner()) {
         delete state.drafts[m.id];
         draft = null;
       }
-      // 保存できなかった入力を「入力し直す」で戻した下書きは、その後に試合が変わっても捨てない（知らせて確かめてもらう）
-      var staleBack = !!(draft && draft.fromQueue && draft.rev !== m.rev && !locked);
+      // 保存できなかった入力を「入力し直す」で戻した下書き・取り消した保存待ちの後の仮の版で入れた下書きは、
+      // その後に試合が変わっても捨てない（知らせて確かめてもらう）
+      var staleBack = !!(draft && ((draft.fromQueue && draft.rev !== m.rev) || draft.staleBase) && !locked);
       if (draft && !staleBack && (draft.rev !== m.rev || locked)) {
         // 別の画面で更新された・確定済みになった試合の下書きは捨てる
         delete state.drafts[m.id];
@@ -4338,7 +4390,9 @@
       if (l1) l1.className = l2.className = 'legs-input legs-input--small';
       var draftMark = el('span', { className: 'match-editor__draft', text: '未保存の入力', hidden: !draft });
       var onInput = function () {
-        state.drafts[m.id] = { rev: m.rev, p1: p1.value, p2: p2.value, l1: l1 ? l1.value : '', l2: l2 ? l2.value : '' };
+        var prev = state.drafts[m.id];
+        // 入力した人・戻した入力の印・保存待ちの後の仮の版で入れたこと（basedOn）は、編集しても残す
+        state.drafts[m.id] = { actor: draftOwner(), fromQueue: !!(prev && prev.fromQueue), basedOn: m.queued ? m.queued.id : (prev && prev.basedOn) || '', staleBase: !!(prev && prev.staleBase && !m.queued), rev: m.rev, p1: p1.value, p2: p2.value, l1: l1 ? l1.value : '', l2: l2 ? l2.value : '' };
         draftMark.hidden = false;
         if (batchUi) batchUi();
       };
@@ -7143,7 +7197,7 @@
       if (d.historyOmitted) {
         if (!d.historyRequested && !state.busy) {
           d.historyRequested = true;
-          loadDetail(d.event.id);
+          loadDetail(d.event.id, true);
           return el('p', { className: 'muted', text: '履歴を読み込んでいます…' });
         }
         return el('section', { className: 'panel' }, [
