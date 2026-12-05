@@ -193,3 +193,22 @@ export async function organizerHome(page, request, email = ORGANIZER) {
   await googleLogin(page);
   await page.locator('#event-list').waitFor();
 }
+
+/** 運営画面の試合結果の保存待ち（保存キュー）がなくなるまで待つ（右上の件数の表示が消える） */
+export async function waitSaved(page) {
+  await expect(page.locator('body.has-queue')).toHaveCount(0, { timeout: 30000 });
+}
+
+/** 運営画面を従来の保存（押したら応答まで待つ）で開く。admin/config.js の optimisticResults: false と同じ */
+export async function classicSave(page) {
+  await page.addInitScript(() => {
+    let value;
+    Object.defineProperty(window, 'TPOC_ADMIN_CONFIG', {
+      configurable: true,
+      get: () => value,
+      set: (v) => {
+        value = Object.assign({}, value || {}, v, { optimisticResults: false });
+      },
+    });
+  });
+}

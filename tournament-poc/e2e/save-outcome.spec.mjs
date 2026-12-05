@@ -5,7 +5,11 @@ import { routeAppsScript, publishedSample, fakeGoogle, googleLogin, ORGANIZER, A
 
 const ADMIN_PAGE = '/pages/admin/index.html';
 
-/** admin/config.js の値に通信の期限（短く）を足す */
+/**
+ * admin/config.js の値に通信の期限（短く）を足す。
+ * この試験は従来の保存（押したら応答まで待つ。optimisticResults: false で戻せる方式）の保証を確かめる。
+ * 試合結果の保存待ち（後ろで保存する方式）での同じ保証は queue.spec.mjs で確かめる。
+ */
 async function shortTimeouts(page, ms) {
   await page.addInitScript((t) => {
     let value;
@@ -13,7 +17,7 @@ async function shortTimeouts(page, ms) {
       configurable: true,
       get: () => value,
       set: (v) => {
-        value = Object.assign({}, v, { timeouts: { query: t, mutate: t, long: t } });
+        value = Object.assign({}, v, { timeouts: { query: t, mutate: t, long: t }, optimisticResults: false });
       },
     });
   }, ms);

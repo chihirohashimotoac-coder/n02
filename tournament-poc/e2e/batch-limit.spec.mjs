@@ -1,7 +1,7 @@
 // 監査 PR-15（W-005）: まとめて確定は 1 回に 64 試合まで（サーバーの上限は変えない）。65 試合以上あるときは
 // 「64 試合を確定（残り n 試合）」として、押すたびに画面の順で 64 試合ずつ送り、保存できた分だけ下書きから外す。
 import { test, expect } from '@playwright/test';
-import { reset, adminCall, loginSession, routeAppsScript, fakeGoogle, googleLogin, ORGANIZER, ADMIN_ENDPOINT, expectNoHorizontalOverflow } from './helpers.mjs';
+import { reset, adminCall, loginSession, routeAppsScript, fakeGoogle, googleLogin, classicSave, ORGANIZER, ADMIN_ENDPOINT, expectNoHorizontalOverflow } from './helpers.mjs';
 
 const ADMIN_PAGE = '/pages/admin/index.html';
 test.describe.configure({ timeout: 240_000 });
@@ -38,7 +38,10 @@ async function interceptBatch(page, request, handler) {
   return seen;
 }
 
+// この試験は従来の保存（optimisticResults: false）でのまとめて確定（1 回の要求で全件か無か）を確かめる。
+// 保存待ちの方式で、まとめて確定した結果が 64 件ずつの要求になることは queue.spec.mjs で確かめる。
 async function open(page, request, s) {
+  await classicSave(page);
   await fakeGoogle(page, request, ORGANIZER);
   await page.goto(`${ADMIN_PAGE}#e=${s.id}`);
   await googleLogin(page);
