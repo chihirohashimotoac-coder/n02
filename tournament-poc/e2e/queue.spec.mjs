@@ -4,11 +4,14 @@
 // 複数のタブで二重に送らない・別のアカウントの保存待ちを送らない／表示しない。
 // 従来の保存（optimisticResults: false）の保証は save-outcome.spec.mjs で確かめる。まとめて確定はどちらの方式でも
 // 1 回の要求で応答を待つ（batch-limit.spec.mjs・v08-flow.spec.mjs は既定の方式のまま）。
+import { createHash } from 'node:crypto';
 import { test, expect } from '@playwright/test';
 import { reset, adminCall, loginSession, routeAppsScript, publishedSample, fakeGoogle, googleLogin, waitSaved, openTab, classicSave, ORGANIZER, ADMIN_ENDPOINT } from './helpers.mjs';
 
 const ADMIN_PAGE = '/pages/admin/index.html';
 const SAVES = new Set(['saveMatchResult', 'saveMatchResults']);
+/** 保存待ちの持ち主の印（サーバーの queueOwner_ と同じ作り方。試験用の Google ログインの sub は 'sub-' + メールアドレス（tests/gas-mock.mjs）） */
+const owner = (email) => 'g#' + createHash('md5').update('tpoc-queue-owner\n' + 'sub-' + email, 'utf8').digest('hex');
 
 /**
  * 試合結果の保存（saveMatchResult・saveMatchResults）だけを handler に渡す。ほかの要求は通常の模擬サーバーへ。
@@ -330,7 +333,7 @@ test('遅れて届いた保存の応答で、その間に入力していた別�
 test('従来の方式（optimisticResults: false）に戻しても、端末に残っている自分の保存待ちは表示し、送り終える', async ({ page, request }) => {
   const sample = await publishedSample(request);
   const m = sample.groups[3].matches[0];
-  const own = { v: 1, id: 'own-request-0001', seq: 1, actor: 'g#sub-' + ORGANIZER /* 試験用の Google ログイン（tests/gas-mock.mjs）の sub */, eventId: sample.event.id, matchId: m.id, rev: m.rev, after: '', payload: { matchId: m.id, rev: m.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '2' }, okMessage: '', state: 'queued', tries: 0, message: '', createdAt: Date.now() };
+  const own = { v: 1, id: 'own-request-0001', seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, matchId: m.id, rev: m.rev, after: '', payload: { matchId: m.id, rev: m.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '2' }, okMessage: '', state: 'queued', tries: 0, message: '', createdAt: Date.now() };
   await page.addInitScript((e) => {
     if (!sessionStorage.getItem('seeded')) {
       localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
@@ -384,7 +387,7 @@ test('別のアカウントの保存待ちは、送らず・表示せず・消�
   const sample = await publishedSample(request);
   const matchId = sample.groups[3].matches[0].id;
   const rev = sample.groups[3].matches[0].rev;
-  const foreign = { v: 1, id: 'foreign-request-0001', seq: 1, actor: 'g#sub-someone-else@example.org', eventId: sample.event.id, matchId, rev, payload: { matchId, rev, status: 'final', correction: false, p1Legs: '0', p2Legs: '3' }, okMessage: '', state: 'queued', tries: 0, message: '', createdAt: Date.now() };
+  const foreign = { v: 1, id: 'foreign-request-0001', seq: 1, actor: owner('someone-else@example.org'), eventId: sample.event.id, matchId, rev, payload: { matchId, rev, status: 'final', correction: false, p1Legs: '0', p2Legs: '3' }, okMessage: '', state: 'queued', tries: 0, message: '', createdAt: Date.now() };
   await page.addInitScript((e) => {
     if (!localStorage.getItem('tpoc-q:' + e.id)) localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
   }, foreign);
@@ -532,4 +535,21 @@ test('保存待ちを残したまま大会の一覧へ移っても、後ろで�
   await page.waitForTimeout(500);
   await expect(page.locator('.event-head__title')).toHaveCount(0);
   expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')).length)).toBe(0);
+});
+
+test('途中まで書き込まれた（PARTIAL_WRITE）: 照合で保存済みとせず、利用者に確かめてもらう。ほかの書き込みも止める', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ reply }) => {
+    await reply(JSON.stringify({ ok: false, error: { code: 'PARTIAL_WRITE', message: '保存が途中で止まりました。' } }));
+  });
+  const { card } = await openGroupD(page, request, sample);
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('1');
+  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(card(0).getByRole('alert')).toContainText('保存が途中で止まりました。');
+  await expect(page.locator('#busy-indicator')).toHaveText('保存できていない結果 1 件');
+  await delay(1500);
+  expect(seen.length).toBe(1); // 送り直さない・照合で外さない
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')).length)).toBe(1);
 });

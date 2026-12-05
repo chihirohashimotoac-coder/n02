@@ -230,3 +230,16 @@ test('差分を当てる: 手元にない試合の印（$same）があれば当�
   assert.deepEqual(plain(ok.stages[0].groups[0].matches[0]), local.stages[0].groups[0].matches[0]);
   assert.deepEqual(plain(ok.history), [], '古い履歴は持たない（履歴タブを開くときに読み直す）');
 });
+
+test('照合用の値（viewToken）は見る人ごとに違う（メールアドレスの伏せ方は本人かどうかで変わるため、別の人の表示に差分を当てさせない）', () => {
+  const p = setupPair();
+  p.ok('initializeStorage');
+  const auth = p.loginAs('organizer@example.org');
+  p.link(auth);
+  const d = p.ok('createSampleEvent', {}, { auth }).detail;
+  const index = p.admin.fn('matchViewIndex_');
+  const ev = { owner_email: 'organizer@example.org' };
+  const as = (sub, email) => index(d, 'editor', ev, { user: { kind: 'google', sub, email } }).token;
+  assert.notEqual(as('111', 'a@example.org'), as('222', 'b@example.org'));
+  assert.equal(as('111', 'a@example.org'), as('111', 'a@example.org'));
+});

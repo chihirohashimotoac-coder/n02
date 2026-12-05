@@ -352,7 +352,7 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond) {
       var beforeIndex = null;
       if (base) {
         var beforeBundle = collectEvent_(ctx, targetEventId);
-        beforeIndex = matchViewIndex_(buildEventView_(beforeBundle, true), eventRole_(ctx.user, beforeBundle.event, ctx), beforeBundle.event);
+        beforeIndex = matchViewIndex_(buildEventView_(beforeBundle, true), eventRole_(ctx.user, beforeBundle.event, ctx), beforeBundle.event, ctx);
         if (beforeIndex.token !== base) beforeIndex = null;
       }
       // 差分応答では履歴を返さないので、履歴は読まずに行を足すだけにする（03_storage.js の flushHistory_）

@@ -37,10 +37,16 @@ test('ID トークン: sub がない・不正なものは拒否し、sub・メ�
   // 偽のメールアドレス（形式違い）・メール未確認は拒否
   assert.throws(() => verify(fakeIdToken('not-an-email', clock, { sub: '48' })), (e) => e.appCode === 'AUTH_INVALID');
   assert.throws(() => verify(fakeIdToken('a@example.org', clock, { sub: '49', email_verified: 'false', hd: 'example.org' })), (e) => e.appCode === 'AUTH_INVALID');
-  // ログインの応答に sub は含めない
+  // ログインの応答に sub は含めない。運営画面の保存待ちの持ち主の印（queueOwner）は sub から作った別の値で、
+  // 同じアカウントなら毎回同じ・別のアカウントなら違う（メールアドレスが同じでも）
   const res = p.ok('login', { idToken: fakeIdToken('a@example.org', clock, { sub: SUB.alice }) }, { auth: 'anon' });
-  assert.deepEqual(Object.keys(res).sort(), ['email', 'expiresAt', 'session']);
+  assert.deepEqual(Object.keys(res).sort(), ['email', 'expiresAt', 'queueOwner', 'session']);
   assert.ok(!JSON.stringify(res).includes(SUB.alice));
+  assert.match(res.queueOwner, /^[0-9a-f]{32}$/);
+  const again = p.ok('login', { idToken: fakeIdToken('a@example.org', clock, { sub: SUB.alice }) }, { auth: 'anon' });
+  assert.equal(again.queueOwner, res.queueOwner);
+  const reused = p.ok('login', { idToken: fakeIdToken('a@example.org', clock, { sub: SUB.alice + '9' }) }, { auth: 'anon' });
+  assert.notEqual(reused.queueOwner, res.queueOwner);
 });
 
 test('tokeninfo の障害: 混雑（429・5xx）はトークンの誤りと言わずに UNAVAILABLE。通信の例外の文面（URL にトークンを含みうる）はログに出さない', () => {
