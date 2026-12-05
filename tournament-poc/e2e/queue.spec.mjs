@@ -511,6 +511,29 @@ test('取り消した保存待ちの後に続く保存待ちは送らない（�
   const box = card(1).getByRole('alert');
   await expect(box.getByRole('button', { name: '同じ操作としてもう一度送る' })).toBeVisible();
   await expect(box.getByRole('button', { name: '入力し直す' })).toHaveCount(0);
+  // 取り消しの印で止まった後の保存待ちも、カードに理由と取り消すボタンを出す
+  await expect(card(0).getByRole('alert').getByRole('button', { name: 'この入力を取り消す' })).toBeVisible();
+});
+
+test('確定済みの試合の訂正が拒まれた: 「入力し直す」で訂正の欄を開いたまま入力を戻す（入力を消さない）', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const target = sample.groups[3].matches[2];
+  expect((await adminCall(request, 'saveMatchResult', { matchId: target.id, rev: target.rev, status: 'final', p1Legs: 3, p2Legs: 0 }, sample.auth)).ok).toBe(true);
+  await interceptSaves(page, request, async ({ reply }) => {
+    await reply(JSON.stringify({ ok: false, error: { code: 'VALIDATION', message: '入力を確かめてください。' } }));
+  });
+  const { card } = await openGroupD(page, request, sample);
+  await card(2).getByRole('button', { name: '訂正', exact: true }).click();
+  await card(2).locator('input').nth(0).fill('3');
+  await card(2).locator('input').nth(1).fill('2');
+  await card(2).getByRole('button', { name: '訂正して確定' }).click();
+  const alert = card(2).getByRole('alert');
+  await expect(alert).toContainText('入力を確かめてください。');
+  await alert.getByRole('button', { name: '入力し直す' }).click();
+  await expect(card(2).locator('input').nth(0)).toHaveValue('3');
+  await expect(card(2).locator('input').nth(1)).toHaveValue('2');
+  await expect(card(2).locator('input').nth(1)).toBeEnabled();
 });
 
 /** 5 組 × 6 人の総当たり（各組 15 試合・計 75 試合）を作る */
