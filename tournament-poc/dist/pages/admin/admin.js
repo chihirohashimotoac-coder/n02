@@ -546,7 +546,7 @@
     }
     var timeouts = resolveTimeouts(config);
     var mainRunner = createFetchRunner(win, config.endpoint, currentAuth);
-    // 試合結果を前提にする操作: 自動の送り直し（混雑・通信の失敗）の 1 回ごとにも保存待ちを確かめる
+    // 書き込み（runMutation）: 自動の送り直し（混雑・通信の失敗）の 1 回ごとにも保存待ちを確かめる
     var api = createApi(function (request, ok, fail) {
       if (dependentBlocked(request)) return ok({ ok: false, error: { code: 'BLOCKED', message: '試合結果の保存待ちがあるため、送るのを止めました。保存が終わってから、もう一度操作してください。' } });
       return mainRunner(request, ok, fail);
@@ -753,10 +753,14 @@
       return true;
     }
 
-    /** 送る直前の確かめ（知らせない）: 試合結果を前提にする操作で、その大会（次期の照合は前期も）に保存待ちがある・表示が保存より古い */
+    /**
+     * 送る直前の確かめ（知らせない）: runMutation の書き込みで、その大会（次期の照合は前期も）に保存待ちがある・表示が保存より古い。
+     * 1 回目は runMutation が保存待ちを待ってから送るので通る。送り直しの前に保存待ちが入ったら送らない（スイス式の次の回戦など）
+     */
+    var mutationGuard = null; // runMutation が送っている間 { event: 送った画面の大会 }
     function dependentBlocked(request) {
-      if (!RESULT_DEPENDENT[request.action]) return false;
-      var ev = (request.payload && request.payload.eventId) || state.eventId;
+      if (!mutationGuard || !request.requestId) return false;
+      var ev = (request.payload && request.payload.eventId) || mutationGuard.event;
       if (!ev) return false;
       if (queueFor(ev).length || queueHidden(ev)) return true;
       if (request.action !== 'reconcileNextSeason') return false;
@@ -807,6 +811,7 @@
       setBusy(true);
       mutationEpoch++;
       mutationInFlight = true;
+      mutationGuard = { event: qEvent };
       return sendFn()
         .then(
           // 応答が届いた時点で進める（この後の読み直し（競合の後など）は、保存より後の読み込みとして扱う）
@@ -842,6 +847,7 @@
         .then(function (data) {
           setBusy(false);
           mutationInFlight = false;
+          mutationGuard = null;
           pumpQueue();
           // 保存の前に始めた読み込みは使わない（loadDetail）。「更新中…」の表示だけ戻す
           if (state.detailRefreshing && !detailFlight) state.detailRefreshing = false;
@@ -1499,10 +1505,16 @@
       // 選んだ保存待ちだけを外す（同じ試合に別のタブの保存待ちがあっても、それは送る）
       var unknown = !!e.unsure || e.state === 'unconfirmed' || e.state === 'sending';
       if (unknown) e.unsure = true; // 別のタブにも結果が分からなかったことを伝える（取り消しの印に残す）
-      delete queueMine[e.id];
-      // 別のタブに「保存できた」と取り違えさせないよう、外す前に印を付ける
+      // 別のタブに「保存できた」と取り違えさせないよう、外す前に印を付ける。印を書けなければ外さない
+      var before = { state: e.state, unsure: e.unsure };
       e.state = 'discarded';
-      queueSave(e);
+      if (!queueSave(e)) {
+        e.state = before.state;
+        e.unsure = before.unsure;
+        toast('error', 'この端末の保存領域がいっぱいのため、取り消せませんでした。ほかのタブ・サイトのデータを減らしてから、もう一度取り消してください。');
+        return;
+      }
+      delete queueMine[e.id];
       queueRemove(e);
       // 結果が分からなかった保存待ち: サーバーの内容を読み直せるまで、その試合を入力させない（新しい要求で同じ結果を送らせない）
       if (unknown) holdUnsure(e.matchId);
@@ -4040,7 +4052,7 @@
         if (state.matchFilter !== 'all' && state.matchFilter !== sec.id) return;
         // 保存待ちの結果は重ねて表示する。保存できていない結果は「未確定のみ」でも出す（確かめてもらうため）
         var ms = withQueue(sec.matches, d.event.id).filter(function (m) {
-          if (state.statusFilter === 'open') return (m.status !== 'final' && m.status !== 'void' && m.status !== 'bye') || state.editing[m.id] || (m.queued && queueIsProblem(m.queued));
+          if (state.statusFilter === 'open') return (m.status !== 'final' && m.status !== 'void' && m.status !== 'bye') || state.editing[m.id] || !!m.queued;
           if (state.statusFilter === 'final') return m.status === 'final' || m.status === 'bye';
           return true;
         });
@@ -4345,15 +4357,18 @@
         el('span', { text: (m.label || 'R' + m.round) + '・' + specText(spec) }),
         el('span', { className: 'status status--' + m.status, text: MATCH_STATUS_LABEL[m.status] || m.status }),
       ]);
+      // 不戦・実施なし・相手未確定になった試合にも、保存できていない保存待ちの案内と取り消しを出す（前の試合の訂正などで変わった）
+      var stray = m.queued ? queueNote(m.queued).body : null;
       if (m.status === 'bye') {
-        return el('article', { className: 'match-editor match-editor--bye', 'data-match-id': m.id }, [meta, el('p', { className: 'muted', text: m.p1.name + ' は不戦（Bye）です。勝ち点は段階の設定（不戦の点）で数えます。' })]);
+        return el('article', { className: 'match-editor match-editor--bye', 'data-match-id': m.id }, [meta, stray, el('p', { className: 'muted', text: m.p1.name + ' は不戦（Bye）です。勝ち点は段階の設定（不戦の点）で数えます。' })]);
       }
       if (m.status === 'void') {
-        return el('article', { className: 'match-editor match-editor--pending', 'data-match-id': m.id }, [meta, el('p', { className: 'muted', text: 'この試合は行いません（グランドファイナルで勝者側の選手が勝ったため）。' })]);
+        return el('article', { className: 'match-editor match-editor--pending', 'data-match-id': m.id }, [meta, stray, el('p', { className: 'muted', text: 'この試合は行いません（グランドファイナルで勝者側の選手が勝ったため）。' })]);
       }
       if (m.status === 'pending') {
         return el('article', { className: 'match-editor match-editor--pending', 'data-match-id': m.id }, [
           meta,
+          stray,
           el('p', { className: 'muted', text: (m.p1.name || '（前の試合の勝者）') + ' vs ' + (m.p2.name || '（前の試合の勝者）') + '　対戦相手が決まると入力できます。' }),
           scheduleEditor(m),
         ]);
