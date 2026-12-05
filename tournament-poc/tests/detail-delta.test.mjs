@@ -228,5 +228,5 @@ test('差分を当てる: 手元にない試合の印（$same）があれば当�
   assert.equal(IO.expandDetailDelta(local, { base: 'a'.repeat(32), token: 'b'.repeat(32), detail: { historyOmitted: true, stages: [{ groups: [{ matches: [{ $same: 'MAT-2' }] }] }] } }), null);
   const ok = IO.expandDetailDelta(local, { base: 'a'.repeat(32), token: 'b'.repeat(32), detail: { viewToken: 'b'.repeat(32), historyOmitted: true, stages: [{ groups: [{ matches: [{ $same: 'MAT-1' }] }] }] } });
   assert.deepEqual(plain(ok.stages[0].groups[0].matches[0]), local.stages[0].groups[0].matches[0]);
-  assert.deepEqual(plain(ok.history), [{ x: 1 }], '履歴は手元のものを残す（履歴タブを開くときに読み直す）');
+  assert.deepEqual(plain(ok.history), [], '古い履歴は持たない（履歴タブを開くときに読み直す）');
 });

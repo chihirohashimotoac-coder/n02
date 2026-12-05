@@ -204,7 +204,7 @@
    * 差分応答（detailDelta）を手元の大会の表示に当てた、新しい表示を返す。当てられなければ null（全体を読み直す）。
    * - 手元の表示の viewToken が delta.base と違う（古い・別の人の変更がある）
    * - 手元にない試合の印（{ $same }）がある
-   * 履歴は返らないので手元のものを残し、historyOmitted を付ける（履歴タブを開くときに読み直す）
+   * 履歴は返らないので空にして historyOmitted を付ける（履歴タブを開くときに読み直す。古い履歴は見せない）
    */
   function expandDetailDelta(current, delta) {
     if (!current || !delta || !delta.detail || typeof delta.base !== 'string' || current.viewToken !== delta.base) return null;
@@ -220,7 +220,7 @@
       else parent[key] = byId[m.$same];
     });
     if (missing) return null;
-    detail.history = current.history || [];
+    detail.history = []; // 古い履歴は持たない（履歴タブを開くときに読み直す）
     detail.historyOmitted = true;
     return detail;
   }
