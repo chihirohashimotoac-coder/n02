@@ -6,7 +6,7 @@
 // 1 回の要求で応答を待つ（batch-limit.spec.mjs・v08-flow.spec.mjs は既定の方式のまま）。
 import { createHash } from 'node:crypto';
 import { test, expect } from '@playwright/test';
-import { reset, adminCall, loginSession, routeAppsScript, publishedSample, fakeGoogle, googleLogin, waitSaved, openTab, classicSave, ORGANIZER, ADMIN_ENDPOINT } from './helpers.mjs';
+import { reset, adminCall, loginSession, routeAppsScript, publishedSample, fakeGoogle, googleLogin, waitSaved, openTab, openSettings, classicSave, ORGANIZER, ADMIN_ENDPOINT } from './helpers.mjs';
 
 const ADMIN_PAGE = '/pages/admin/index.html';
 const SAVES = new Set(['saveMatchResult', 'saveMatchResults']);
@@ -394,7 +394,7 @@ test('遅れて届いた保存の応答で、別のタブで入力しかけた i
   await card(0).locator('input').nth(0).fill('3');
   await card(0).locator('input').nth(1).fill('1');
   await card(0).getByRole('button', { name: '確定', exact: true }).click();
-  await page.getByRole('button', { name: '組み合わせ', exact: true }).click();
+  await openTab(page, '組み合わせ');
   const name = page.getByRole('textbox', { name: 'グループ名' }).first();
   await name.fill('');
   await name.pressSequentially('決勝トーナメント組');
@@ -478,6 +478,10 @@ test('別のアカウントの保存待ちは、送らず・表示せず・消�
   expect(seen.every((s) => s.payload.matchId !== matchId && !(s.payload.results || []).some((r) => r.matchId === matchId))).toBe(true);
   expect(await page.evaluate((k) => localStorage.getItem(k) !== null, 'tpoc-q:' + foreign.id)).toBe(true);
   expect((await serverMatch(request, sample, matchId)).status).not.toBe('final');
+  // 他人の保存待ちが残っている大会では、結果を前提にする操作（削除の前のファイル保存など）を止める（中身は見せない）
+  await openSettings(page, 'その他');
+  await page.getByRole('button', { name: /大会のデータを保存/ }).click();
+  await expect(page.locator('#toast')).toContainText('別のログイン');
 });
 
 /** 5 組 × 6 人の総当たり（各組 15 試合・計 75 試合）を作る */

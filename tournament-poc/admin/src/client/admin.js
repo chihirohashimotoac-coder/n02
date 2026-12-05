@@ -1073,16 +1073,17 @@
     function queuePending(eventId) {
       var hidden = queueHidden(eventId);
       if (!queueFor(eventId).length && !hidden) return false;
-      toast('error', hidden ? 'この端末に、この大会の保存待ちの試合結果があります。Google でログインし直してから操作してください。' : '保存待ち・保存できていない試合結果があります。保存が終わってから（保存できていない結果は「試合結果」タブで確かめてから）、もう一度押してください。');
+      toast('error', hidden ? 'この端末に、別のログイン（または前のログイン）で入力したこの大会の保存待ちの試合結果があります。入力した人でログインして保存を終えるか取り消してから操作してください（Google のログインが古いときは、ログインし直してください）。' : '保存待ち・保存できていない試合結果があります。保存が終わってから（保存できていない結果は「試合結果」タブで確かめてから）、もう一度押してください。');
       pumpQueue();
       return true;
     }
 
     /** sub の分からない Google ログイン: この大会の Google の保存待ちの数（だれの分か分からない） */
     function queueHidden(eventId) {
-      if (!queueStore || queueActor() || actorKey().indexOf('g:') !== 0) return 0;
+      if (!queueStore) return 0;
+      var actor = queueActor();
       return queueAll().filter(function (e) {
-        return e.eventId === eventId && e.actor.indexOf('g#') === 0;
+        return e.eventId === eventId && e.actor !== actor;
       }).length;
     }
 
@@ -1109,6 +1110,21 @@
       });
       // 同じ試合の保存待ちが残っていれば、その後に送る（置き換えない: 別のタブが送り始めた内容と取り違えないため）
       var last = mine[mine.length - 1];
+      // 送る版は、前の保存待ちの後の版か、なければサーバーの版（取り消した保存待ちの後の版を、古い入力欄から送らない）
+      var server = null;
+      state.detail.stages.some(function (st) {
+        return stageSections(st).some(function (sec) {
+          return sec.matches.some(function (x) {
+            if (x.id === m.id) server = x;
+            return !!server;
+          });
+        });
+      });
+      if (payload.rev !== (last ? last.rev + 1 : server && server.rev)) {
+        toast('error', '表示が最新ではありません。最新の内容を読み込みます。確かめてから、もう一度押してください。');
+        loadDetail(eventId, true);
+        return Promise.resolve(false);
+      }
       var id = newRequestId();
       var e = {
         v: 1,
@@ -2375,6 +2391,7 @@
       var seq = ++detailSeq;
       var actor = actorKey();
       state.eventId = eventId;
+      var epoch = mutationEpoch;
       return fetchDetail(eventId)
         .then(function (detail) {
           if (!stillOn(eventId, actor, seq)) return;
@@ -2382,6 +2399,8 @@
           state.noAccess = false;
           state.editing = {};
           render();
+          // 読み込みの間に保存待ちの保存が済んだ: この内容は保存より前かもしれないので読み直す
+          if (epoch !== mutationEpoch) loadDetail(eventId, true);
         })
         .catch(function (err) {
           if (!stillOn(eventId, actor, seq)) return;
@@ -2412,7 +2431,10 @@
         if (epoch === mutationEpoch) return false;
         if (stillOn(eventId, actor, seq)) {
           state.detailRefreshing = false;
-          if (state.detail && !state.busy) render();
+          if (state.detail && !state.busy) {
+            if (background) renderBackground();
+            else render();
+          }
         }
         return true;
       };
