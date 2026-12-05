@@ -1038,8 +1038,11 @@ test('対戦待ちになった試合（前の試合の訂正などで変わっ�
   await page.getByRole('button', { name: 'すべての状態', exact: true }).click();
   const card = page.locator(`.match-editor[data-match-id="${final.id}"]`);
   await expect(card.getByRole('alert')).toContainText('ほかの人が先に更新しました。');
+  // 保存待ちが残っている間は、予定の欄も開かせない（ほかの試合と同じく止める）
+  await expect(card.getByRole('button', { name: '予定・延期' })).toHaveCount(0);
   await card.getByRole('alert').getByRole('button', { name: 'この入力を取り消す' }).click();
   await expect.poll(() => page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')).length)).toBe(0);
+  await expect(card.getByRole('button', { name: '予定・延期' })).toBeVisible();
 });
 
 test('保存待ちを残したまま大会の一覧へ移る: 知らせて端末に残し、一覧では送らない。大会を開き直すと続きを送る（移った先の画面を前の大会に戻さない）', async ({ page, context, request }) => {
@@ -1087,4 +1090,126 @@ test('途中まで書き込まれた（PARTIAL_WRITE）: 照合で保存済み�
   await delay(1500);
   expect(seen.length).toBe(1); // 送り直さない・照合で外さない
   expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')).length)).toBe(1);
+});
+
+test('送り直しを待つ間に別のタブで取り消された保存待ちは、自動の送り直しでも送らず、端末に作り直さない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ reply, pass, n, body }) => {
+    if (n > 1) return pass();
+    // 1 回目は混雑。送り直しを待つ間に、別のタブがこの保存待ちを取り消す（印を書いてから外す）
+    await page.evaluate((id) => {
+      const k = 'tpoc-q:' + id;
+      const e = JSON.parse(localStorage.getItem(k));
+      localStorage.setItem(k, JSON.stringify({ ...e, state: 'discarded' }));
+      localStorage.removeItem(k);
+    }, body.requestId);
+    await reply(JSON.stringify({ ok: false, error: { code: 'BUSY', message: '混み合っています。' } }));
+  });
+  const { ids, card } = await openGroupD(page, request, sample);
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('1');
+  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  await expect.poll(() => seen.length).toBe(1);
+  await delay(4000);
+  expect(seen.length).toBe(1);
+  expect((await serverMatch(request, sample, ids[0])).status).not.toBe('final');
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')).length)).toBe(0);
+});
+
+test('同じオリジンの別の配置（シートの複製など）の保存待ちは、大会・試合が同じでも表示せず送らない（端末からも消さない）', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m0 = sample.groups[3].matches[0];
+  const foreign = { v: 1, seq: 1, ep: 'https://script.google.com/macros/s/another-deployment/exec', actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 0, message: '', createdAt: Date.now(), id: 'other-deployment-request-0001', matchId: m0.id, rev: m0.rev, state: 'queued', payload: { matchId: m0.id, rev: m0.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '0' } };
+  await page.addInitScript((e) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
+  }, foreign);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ pass }) => pass());
+  const { card } = await openGroupD(page, request, sample);
+  await expect(card(0).locator('input').nth(0)).toBeEnabled();
+  await delay(1500);
+  expect(seen.length).toBe(0);
+  expect((await serverMatch(request, sample, m0.id)).status).not.toBe('final');
+  expect(await page.evaluate((k) => localStorage.getItem(k) !== null, 'tpoc-q:' + foreign.id)).toBe(true);
+});
+
+test('まとめて確定の結果が分からない: 保存できていない試合結果があって送れなかったときは、「同じ操作としてもう一度送る」の案内（requestId）を残す', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m2 = sample.groups[3].matches[2];
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ route, body, forward, pass }) => {
+    if (body.action !== 'saveMatchResults') return pass();
+    await forward();
+    return route.abort('connectionreset'); // 応答だけが消える
+  });
+  const { card } = await openGroupD(page, request, sample);
+  for (const i of [0, 1]) {
+    await card(i).locator('input').nth(0).fill('3');
+    await card(i).locator('input').nth(1).fill('0');
+  }
+  await page.locator('.batch-bar').getByRole('button').click();
+  const notice = page.locator('.toast--unconfirmed');
+  await expect(notice).toBeVisible({ timeout: 20000 });
+  // 別のタブで、この大会の別の試合の保存待ちが保存できなかった
+  const failed = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 1, message: '入力を確かめてください。', createdAt: Date.now(), id: 'batch-blocker-request-0001', matchId: m2.id, rev: m2.rev, state: 'failed', payload: { matchId: m2.id, rev: m2.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1' } };
+  await page.evaluate((e) => localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e)), failed);
+  const before = seen.filter((x) => x.action === 'saveMatchResults').length; // 通信の失敗の自動の送り直し（同じ requestId）を含む
+  await notice.getByRole('button', { name: '同じ操作としてもう一度送る' }).click();
+  await expect(page.locator('#toast')).toContainText('保存できていない試合結果が 1 件');
+  await expect(notice.getByRole('button', { name: '同じ操作としてもう一度送る' })).toBeVisible();
+  const batches = seen.filter((x) => x.action === 'saveMatchResults');
+  expect(batches.length).toBe(before);
+  expect(new Set(batches.map((x) => x.requestId)).size).toBe(1);
+});
+
+test('入力しかけた試合が別の画面で変わった（別のタブの保存の後の読み直し）: 下書きを黙って捨てず、確かめて入力欄に戻せる', async ({ context, request }) => {
+  const sample = await publishedSample(request);
+  const a = await context.newPage();
+  const b = await context.newPage();
+  for (const p of [a, b]) await routeAppsScript(p, request);
+  const tabA = await openGroupD(a, request, sample);
+  const tabB = await openGroupD(b, request, sample, false);
+  await tabB.card(0).locator('input').nth(0).fill('3');
+  await tabB.card(0).locator('input').nth(1).fill('2');
+  // 別の画面（API）でこの試合が変わる
+  const m0 = await serverMatch(request, sample, tabB.ids[0]);
+  expect((await adminCall(request, 'saveMatchResult', { matchId: m0.id, rev: m0.rev, status: 'live', p1Legs: 1, p2Legs: 0 }, sample.auth)).ok).toBe(true);
+  // タブ A の保存で、タブ B が読み直す
+  await tabA.card(1).locator('input').nth(0).fill('3');
+  await tabA.card(1).locator('input').nth(1).fill('0');
+  await tabA.card(1).getByRole('button', { name: '確定', exact: true }).click();
+  await waitSaved(a);
+  const box = tabB.card(0).getByRole('alert');
+  await expect(box).toContainText('入力しかけた結果（3-2）');
+  await expect(tabB.card(0).locator('input').nth(0)).toHaveValue('1');
+  await box.getByRole('button', { name: '入力欄に戻す' }).click();
+  await expect(tabB.card(0).locator('input').nth(0)).toHaveValue('3');
+  await expect(tabB.card(0).locator('input').nth(1)).toHaveValue('2');
+});
+
+test('「未確定のみ」の表示で、保存待ちの間も延期・振替の欄（理由）を消さない（保存待ちが取り消されたら戻る）', async ({ context, request }) => {
+  const sample = await publishedSample(request);
+  const a = await context.newPage();
+  const b = await context.newPage();
+  for (const p of [a, b]) {
+    await routeAppsScript(p, request);
+    await interceptSaves(p, request, async ({ reply }) => reply(JSON.stringify({ ok: false, error: { code: 'VALIDATION', message: '入力を確かめてください。' } })));
+  }
+  const tabA = await openGroupD(a, request, sample);
+  const tabB = await openGroupD(b, request, sample, false);
+  await b.getByRole('button', { name: '未確定のみ', exact: true }).click();
+  const id3 = tabB.ids[3];
+  await tabB.card(3).getByRole('button', { name: '予定・延期' }).click();
+  await tabB.card(3).getByLabel('理由（運営画面だけに表示）').fill('会場の都合');
+  await tabA.card(3).locator('input').nth(0).fill('3');
+  await tabA.card(3).locator('input').nth(1).fill('0');
+  await tabA.card(3).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(tabB.card(3).locator('.status')).toContainText('確定（');
+  await expect(tabA.card(3).getByRole('alert')).toContainText('入力を確かめてください。');
+  await tabA.card(3).getByRole('alert').getByRole('button', { name: 'この入力を取り消す' }).click();
+  await expect(tabB.card(3).locator('input').nth(0)).toBeEnabled();
+  await expect(b.locator(`.match-editor[data-match-id="${id3}"]`).getByLabel('理由（運営画面だけに表示）')).toHaveValue('会場の都合');
 });
