@@ -223,6 +223,26 @@ test('差分応答: 共同主催者・スタッフ（実行者のメールアド
   assert.ok(stats.delta > 0);
 });
 
+test('差分応答: 段階の設定に差分の印と同じ形（{ $same: 試合 ID }）の値があれば全体を返す（試合と取り違えない）', () => {
+  const { p, auth } = ready();
+  const { id, st } = createWith(p, auth, { template: 'robin', groupCount: 1 }, 4);
+  p.ok('autoAssign', { eventId: id, stageId: st.id }, { auth });
+  p.ok('generateMatches', { eventId: id, stageId: st.id }, { auth });
+  const [a, b] = allMatches(p.ok('eventDetail', { eventId: id }, { auth }).stages[0]);
+  const sheet = p.store.get().getSheetByName('Stages');
+  const col = sheet.rows[0].indexOf('config_json');
+  const row = sheet.rows.findIndex((r) => r[0] === st.id);
+  const config = JSON.parse(sheet.rows[row][col] || '{}');
+  config.lastDraw = { $same: a.id };
+  sheet.rows[row][col] = JSON.stringify(config);
+  const local = p.ok('eventDetail', { eventId: id }, { auth });
+  assert.deepEqual(plain(local.stages[0].config.lastDraw), { $same: a.id }, '設定の値はそのまま表示に出る');
+  const res = p.call('saveMatchResult', { matchId: b.id, rev: b.rev, status: 'final', p1Legs: 2, p2Legs: 1 }, { auth, request: { respond: { delta: local.viewToken } } });
+  assert.equal(res.ok, true);
+  assert.equal(res.data.detailDelta, undefined);
+  assert.deepEqual(plain(res.data.detail.stages[0].config.lastDraw), { $same: a.id });
+});
+
 test('差分を当てる: 手元にない試合の印（$same）があれば当てない', () => {
   const local = { viewToken: 'a'.repeat(32), history: [{ x: 1 }], stages: [{ groups: [{ matches: [{ id: 'MAT-1', p1: {}, p2: {}, status: 'final' }] }] }] };
   assert.equal(IO.expandDetailDelta(local, { base: 'a'.repeat(32), token: 'b'.repeat(32), detail: { historyOmitted: true, stages: [{ groups: [{ matches: [{ $same: 'MAT-2' }] }] }] } }), null);

@@ -5517,12 +5517,28 @@ function matchViewIndex_(view, role, event, ctx) {
   return { json: json, token: md5Hex_(parts.join('\n')), ambiguous: ambiguous };
 }
 
+/** 段階の中に、差分の印と同じ形（{ $same: 文字列 } だけ）のデータがある（設定の値など）: 差分を使わない（運営画面が試合と取り違える） */
+function hasSamePlaceholder_(view) {
+  var found = false;
+  var walk = function (node) {
+    if (found || !node || typeof node !== 'object') return;
+    if (!Array.isArray(node) && typeof node.$same === 'string' && Object.keys(node).length === 1) {
+      found = true;
+      return;
+    }
+    (Array.isArray(node) ? node : Object.keys(node).map(function (k) { return node[k]; })).forEach(walk);
+  };
+  walk(view.stages);
+  walk(view.groups);
+  return found;
+}
+
 /**
  * 差分応答: 運営画面が持つ表示（base = 保存前の token と同じ）から変わっていない試合を { $same: 試合 ID } に置き換える。
  * 運営画面は手元の同じ ID の試合で埋め戻す（admin.js の applyDetailDelta）。埋め戻した結果は、全体を読み直した表示と同じになる
  */
 function compactDetail_(detail, before, after) {
-  if (before.ambiguous || after.ambiguous) return null;
+  if (before.ambiguous || after.ambiguous || hasSamePlaceholder_(detail)) return null;
   var changed = 0;
   eachMatchView_(detail, function (m, parent, key) {
     if (before.json[m.id] !== undefined && before.json[m.id] === after.json[m.id]) parent[key] = { $same: m.id };

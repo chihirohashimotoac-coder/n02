@@ -733,7 +733,12 @@
       if (!RESULT_DEPENDENT[action] || !state.eventId) return false;
       if (queuePending(state.eventId)) return true;
       if (action !== 'reconcileNextSeason') return false;
-      var prev = state.detail && state.detail.season ? state.detail.season.prevEventId : '';
+      if (!state.detail || state.detail.event.id !== state.eventId) {
+        // 読み込み中: 前期が分からないうちは送らない
+        toast('error', '大会の内容を読み込んでいます。読み込みが終わってから、もう一度送ってください。');
+        return true;
+      }
+      var prev = state.detail.season ? state.detail.season.prevEventId : '';
       if (prev && queuePending(prev)) return true;
       if (state.detailSavedEpoch === queueSavedEpoch) return false;
       toast('error', '試合結果が保存されたため、前期の結果との違いを読み直します。確かめてから、もう一度送ってください。');
@@ -878,6 +883,8 @@
     });
     var queueApi = createApi(function (request, ok, fail) {
       if (!queueSending || !authFor(queueSending)) return ok({ ok: false, error: { code: 'ACTOR_CHANGED', message: 'ログインが変わったため、送るのを止めました。入力した人でログインすると再開します。' } });
+      // 自動の送り直し（混雑・通信の失敗）の前にも、その大会を開いているかを確かめる（開いている大会の分だけ送る）
+      if (queueSending.eventId !== state.eventId) return ok({ ok: false, error: { code: 'ACTOR_CHANGED', message: 'この大会を開くと、続きを送ります。' } });
       var sending = queueSending;
       return queueRunner(request, ok, function (err) {
         // 通信の失敗・期限切れ: サーバーが実行したか分からない。自動の送り直しの前に端末に残す（後の応答が何でも入力し直させない）
@@ -979,7 +986,8 @@
     }
 
     function queueIsProblem(e) {
-      return !QUEUE_ACTIVE[e.state] || !!e.manual || !!queueStalled[e.id];
+      // after: 前の版の運営画面が入れた「前の保存待ちの後に続く」保存待ち（仮の版で送るので、自動では送らない。取り消してもらう）
+      return !QUEUE_ACTIVE[e.state] || !!e.manual || !!queueStalled[e.id] || !!e.after;
     }
 
     /**
@@ -1016,7 +1024,8 @@
 
     function wakeWaiters() {
       queueWaiters = queueWaiters.filter(function (w) {
-        if (queueActive(w.eventId)) return true;
+        // 別の大会へ移った: その大会の保存待ちは送らないので待たない（待っていた操作は送らずに知らせる）
+        if (w.eventId === state.eventId && queueActive(w.eventId)) return true;
         w.resolve();
         return false;
       });
@@ -1113,6 +1122,11 @@
      * 戻り値: Promise（キュー: すぐ true / 従来の保存: mutate の結果）
      */
     function saveResult(m, payload, okMessage, cleanup) {
+      if (heldUnsure(m.id)) {
+        toast('error', 'この試合は、保存できたか分からないまま取り消した結果があります。最新の内容を読み込んでから入力してください。');
+        if (state.detail) loadDetail(state.detail.event.id, true);
+        return Promise.resolve(false);
+      }
       // 進出の確認の表示は、結果を変えたら作り直してもらう（確認した内容と違う進出にしない）
       invalidateAdvPreview();
       if (state.detail && queueStore && queueActor()) {
@@ -1169,6 +1183,11 @@
       return Promise.resolve(true);
     }
     var queueSeq = 0;
+    // 結果が分からないまま取り消した試合 { 試合 ID: 取り消したときの detailVersion }。サーバーの内容を読み直すまで入力させない
+    var unsureHold = {};
+    function heldUnsure(matchId) {
+      return unsureHold[matchId] === detailVersion;
+    }
     var queueSavedEpoch = 0; // 保存待ちが保存できるたびに増える（どの大会でも・どのタブでも）
     var queueMine = {}; // このタブで入力した保存待ち { id: true }。保存できたら、どのタブが送ってもこのタブで知らせる
     var queueSaved = {}; // 前に知らせてから保存できた試合 { 試合 ID: 状態 }
@@ -1368,13 +1387,14 @@
     function queueFailed(e, err) {
       var code = err && err.code;
       var now = Date.now();
-      e.tries = (e.tries || 0) + 1;
       e.message = (err && err.message) || 'エラーが発生しました。';
       if (code === 'ACTOR_CHANGED') {
+        // ログイン・開いている大会が変わった（送り直しの回数には数えない）
         e.state = 'retry';
         if (!queueSave(e)) queueStall(e);
         return queueRepaint(e.eventId);
       }
+      e.tries = (e.tries || 0) + 1;
       // 試合が見つからない（NOT_FOUND）も外さない: 権限が一時的に外れただけのこともある。下の「保存失敗」で残し、利用者に取り消してもらう
       var partial = code === 'UNCONFIRMED' && err.cause && err.cause.code === 'PARTIAL_WRITE';
       if (partial || code === 'PARTIAL_WRITE') {
@@ -1449,19 +1469,17 @@
      * keepInput なら、その試合の最後の入力を入力欄（下書き）に戻す
      */
     function queueDiscard(e, keepInput) {
-      var group = queueFor(e.eventId).filter(function (x) {
-        return x.matchId === e.matchId;
-      });
-      if (!group.length) group = [e];
-      group.forEach(function (x) {
-        delete queueMine[x.id];
-        // 別のタブに「保存できた」と取り違えさせないよう、外す前に印を付ける
-        x.state = 'discarded';
-        queueSave(x);
-        queueRemove(x);
-      });
+      // 選んだ保存待ちだけを外す（同じ試合に別のタブの保存待ちがあっても、それは送る）
+      var unknown = !!e.unsure || e.state === 'unconfirmed';
+      delete queueMine[e.id];
+      // 別のタブに「保存できた」と取り違えさせないよう、外す前に印を付ける
+      e.state = 'discarded';
+      queueSave(e);
+      queueRemove(e);
+      // 結果が分からなかった保存待ち: サーバーの内容を読み直せるまで、その試合を入力させない（新しい要求で同じ結果を送らせない）
+      if (unknown) unsureHold[e.matchId] = detailVersion;
       if (keepInput) {
-        var x = group[group.length - 1];
+        var x = e;
         var p = x.payload;
         var sets = p.p1Sets !== undefined;
         var str = function (v) {
@@ -2905,7 +2923,17 @@
           staffPasswordForm(eventId),
           el('p', null, [el('a', { href: '#', text: '自分の大会の一覧へ' })]),
         ]),
+        noAccessQueue(eventId),
       ]);
+    }
+
+    /** 権限がない大会に、この人の保存待ちが端末に残っている: 取り消せるようにする（ほかの人の操作を止めたままにしない） */
+    function noAccessQueue(eventId) {
+      var list = queueFor(eventId);
+      if (!list.length) return null;
+      return el('section', { className: 'panel' }, [el('h3', { text: 'この大会の保存待ち（' + list.length + ' 件）' })].concat(list.map(function (e) {
+        return queueNote(Object.assign({}, e, { manual: true, unsure: true, message: e.message || 'この大会を運営する権限がないため送れません。権限が戻れば送れます。不要なら取り消してください。' })).body;
+      })));
     }
 
     function selectText(node) {
@@ -4056,7 +4084,7 @@
       var out = [];
       withQueue(stageMatches(st), state.detail.event.id).forEach(function (m) {
         var dr = state.drafts[m.id];
-        if (!dr || dr.actor !== draftOwner() || dr.rev !== m.rev || m.storedStatus === 'final' || m.queued || m.status === 'pending' || m.status === 'bye' || m.status === 'void' || state.editing[m.id]) return;
+        if (!dr || dr.actor !== draftOwner() || heldUnsure(m.id) || dr.rev !== m.rev || m.storedStatus === 'final' || m.queued || m.status === 'pending' || m.status === 'bye' || m.status === 'void' || state.editing[m.id]) return;
         var spec = m.spec || { format: 'legs', bestOf: m.bestOf };
         if (spec.format === 'fixed') {
           if (checkFixed('final', dr.p1.trim(), dr.p2.trim(), spec.bestOf)) return;
@@ -4270,7 +4298,7 @@
 
     function renderMatchEditor(m) {
       // 保存待ちがある試合は、保存できる（または取り消す）まで入力させない（1 試合 1 件）
-      var queuedLock = !!m.queued;
+      var queuedLock = !!m.queued || heldUnsure(m.id);
       var editing = !!state.editing[m.id] && !queuedLock;
       var locked = (m.storedStatus === 'final' && !editing) || queuedLock;
       var spec = m.spec || { format: 'legs', bestOf: m.bestOf };
@@ -4302,7 +4330,9 @@
       }
       // 保存できなかった入力を「入力し直す」で戻した下書きは、その後に試合が変わっても捨てない（知らせて確かめてもらう）
       var staleBack = !!(draft && draft.fromQueue && draft.rev !== m.rev && !locked);
-      if (draft && !staleBack && (draft.rev !== m.rev || locked)) {
+      // 保存待ち（別のタブの分を含む）で止めている間は、下書きを消さずに残す（表示には使わない）
+      if (queuedLock) draft = null;
+      else if (draft && !staleBack && (draft.rev !== m.rev || locked)) {
         // 別の画面で更新された・確定済みになった試合の下書きは捨てる
         delete state.drafts[m.id];
         draft = null;
@@ -4408,7 +4438,8 @@
         staleBack ? el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力を戻しました。その後にこの試合の結果が変わっています。今の結果と対戦者を確かめてから保存してください。' }) : null,
         el('div', { className: 'btn-row' }, buttons),
         !locked ? specialResultEditor(m, sets) : null,
-        queuedLock && !q.problem ? el('p', { className: 'muted small', text: '保存が終わると、この試合をもう一度入力できます（予定も保存の後に変えられます）。' }) : null,
+        queuedLock && !m.queued ? el('p', { className: 'error small', role: 'alert', text: '保存できたか分からないまま取り消した結果があります。「最新に更新」で最新の内容を読み込んでから入力してください。' }) : null,
+        m.queued && !q.problem ? el('p', { className: 'muted small', text: '保存が終わると、この試合をもう一度入力できます（予定も保存の後に変えられます）。' }) : null,
         queuedLock ? null : scheduleEditor(m),
       ]);
     }
@@ -4416,6 +4447,7 @@
     /** 保存待ちの試合の印と、保存できなかったときの案内・操作 */
     function queueNote(e) {
       var problem = queueIsProblem(e);
+      if (e.after) e = Object.assign({}, e, { manual: true, unsure: true, state: 'failed', message: '前の版の画面で、前の保存待ちの後に続けて入れた結果です（自動では送りません）。最新の内容を確かめてから、取り消して入力し直してください。' });
       var label = e.manual && e.state === 'unconfirmed' ? QUEUE_STATE_LABEL.unconfirmed : QUEUE_STATE_LABEL[e.state] || '保存待ち';
       if (!problem) return { label: label, problem: false, body: e.message ? el('p', { className: 'muted small', text: e.message }) : null };
       // 保存できたか分からないもの: 新しい要求で入力し直させない（同じ操作として送り直すか、取り消してサーバーの内容を見る）
