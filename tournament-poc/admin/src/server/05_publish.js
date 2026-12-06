@@ -142,6 +142,7 @@ function upsertSnapshotRow_(ctx, table, key, json, version, isDefault) {
     Object.keys(rec).forEach(function (k) {
       existing[k] = rec[k];
     });
+    existing._complete = true; // 全列を置き換えた（中身の列を読んでいない表でも書ける。03_storage.js の commitContext_）
     updateRecord_(table, existing);
   } else {
     appendRecords_(table, [rec]);

@@ -5,18 +5,22 @@ import { routeAppsScript, publishedSample, fakeGoogle, googleLogin, ORGANIZER, A
 
 const ADMIN_PAGE = '/pages/admin/index.html';
 
-/** admin/config.js の値に通信の期限（短く）を足す */
-async function shortTimeouts(page, ms) {
-  await page.addInitScript((t) => {
+/**
+ * admin/config.js の値に通信の期限（短く）を足す。
+ * 試合結果を保存する試験は、従来の保存（押したら応答まで待つ。optimisticResults: false で戻せる方式）の保証を確かめる。
+ * 試合結果の保存待ち（後ろで保存する方式）での同じ保証（届かない・応答が消えた・画面を移った）は queue.spec.mjs で確かめる。
+ */
+async function shortTimeouts(page, ms, classic = true) {
+  await page.addInitScript(([t, classic]) => {
     let value;
     Object.defineProperty(window, 'TPOC_ADMIN_CONFIG', {
       configurable: true,
       get: () => value,
       set: (v) => {
-        value = Object.assign({}, v, { timeouts: { query: t, mutate: t, long: t } });
+        value = Object.assign({}, v, { timeouts: { query: t, mutate: t, long: t } }, classic ? { optimisticResults: false } : {});
       },
     });
-  }, ms);
+  }, [ms, classic]);
 }
 
 /** 運営用 API の指定した操作だけ振る舞いを変える（それ以外は通常の模擬サーバーへ）。送られた requestId を記録する */
@@ -131,7 +135,7 @@ test('送った後に画面を移った: 遅れて届いた応答で、移った
 });
 
 test('大会の読み込みが止まった: 待ち続けずに理由と「再読み込み」を出し、押すと開ける', async ({ page, request }) => {
-  await shortTimeouts(page, 2000);
+  await shortTimeouts(page, 2000, false); // 試合結果を保存しない試験なので既定の方式のまま
   const sample = await publishedSample(request);
   let hold = true;
   await routeAppsScript(page, request);

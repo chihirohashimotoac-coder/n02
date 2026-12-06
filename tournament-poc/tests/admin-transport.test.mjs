@@ -95,6 +95,15 @@ test('確認できない: 送り直しても分からない・送り直しの応
   }
 });
 
+test('画面が送る前に止めた（BLOCKED）: 前の送信の結果が分からなければ「確認できない」のまま（同じ requestId で送り直せる）。分かっていればそのエラー', async () => {
+  const s = scripted(['network', { error: { code: 'BLOCKED', message: '止めました。' } }]);
+  await assert.rejects(createApi(s.runner, { timeouts: T, wait: noWait }).mutate('reconcileNextSeason', {}), (e) => e.code === 'UNCONFIRMED' && e.cause.code === 'BLOCKED' && typeof e.resend === 'function');
+  assert.equal(new Set(s.calls.map((c) => c.requestId)).size, 1);
+  const s2 = scripted([{ error: { code: 'BUSY' } }, { error: { code: 'BLOCKED', message: '止めました。' } }]);
+  await assert.rejects(createApi(s2.runner, { timeouts: T, wait: noWait }).mutate('reconcileNextSeason', {}), (e) => e.code === 'BLOCKED');
+  assert.equal(s2.calls.length, 2);
+});
+
 test('「同じ操作としてもう一度送る」は同じ requestId で送り、保存済みなら返す', async () => {
   const s = scripted(['timeout', 'timeout', { data: { duplicate: true } }]);
   const api = createApi(s.runner, { timeouts: T, wait: noWait });

@@ -161,7 +161,7 @@ function handleAdminRequest_(request, startedAt) {
       throw appError_('AUTH_REQUIRED', 'Google でログインするか、管理パスワードを入力してください。');
     }
     var payload = request.payload && typeof request.payload === 'object' && !Array.isArray(request.payload) ? request.payload : {};
-    var data = spec.mutating ? runMutation_(user, action, spec, payload, request.requestId, request.auth) : runQuery_(user, spec, payload, shared);
+    var data = spec.mutating ? runMutation_(user, action, spec, payload, request.requestId, request.auth, request.respond) : runQuery_(user, spec, payload, shared);
     return { ok: true, data: data, elapsedMs: Date.now() - startedAt };
   } catch (err) {
     return errorResponse_(err, startedAt);
@@ -288,7 +288,19 @@ function readWriteJournal_() {
   }
 }
 
-function runMutation_(user, action, spec, payload, requestId, auth) {
+/**
+ * 差分応答に対応する操作（試合結果の保存）。運営画面が request.respond = { delta: 手元の表示の viewToken } を送ったときだけ、
+ * 応答の大会の内容を detail（全体）でなく detailDelta（変わった試合だけ）で返す。手元の表示が保存前のサーバーの内容と
+ * 違う（別の人の変更がある・token が古い）ときは、従来どおり全体を返す。respond を送らない旧版の運営画面には常に全体
+ */
+var DELTA_ACTIONS_ = { saveMatchResult: true, saveMatchResults: true };
+
+function deltaBase_(respond, action) {
+  if (!DELTA_ACTIONS_[action] || !respond || typeof respond !== 'object') return '';
+  return typeof respond.delta === 'string' && /^[0-9a-f]{32}$/.test(respond.delta) ? respond.delta : '';
+}
+
+function runMutation_(user, action, spec, payload, requestId, auth, respond) {
   if (typeof requestId !== 'string' || !REQUEST_ID_PATTERN_.test(requestId)) {
     throw appError_('BAD_REQUEST', 'requestId がありません。画面を再読み込みしてください。');
   }
@@ -334,7 +346,17 @@ function runMutation_(user, action, spec, payload, requestId, auth) {
         }, auth);
         ctx.user = user;
       }
-      if (spec.scope === 'event') authorizeEventPayload_(ctx, payload);
+      var targetEventId = spec.scope === 'event' ? authorizeEventPayload_(ctx, payload) : '';
+      // 差分応答: 保存前の試合の表示を覚えておく（操作は表の行をその場で書き換えるので、先に作る）
+      var base = targetEventId ? deltaBase_(respond, action) : '';
+      var beforeIndex = null;
+      if (base) {
+        var beforeBundle = collectEvent_(ctx, targetEventId);
+        beforeIndex = matchViewIndex_(buildEventView_(beforeBundle, true), eventRole_(ctx.user, beforeBundle.event, ctx), beforeBundle.event, ctx);
+        if (beforeIndex.token !== base) beforeIndex = null;
+      }
+      // 差分応答では履歴を返さないので、履歴は読まずに行を足すだけにする（03_storage.js の flushHistory_）
+      ctx.historyAppendOnly = !!beforeIndex;
       // 監査 PR-05: 作成・追加の再送は、キャッシュが消えていても、前の送信で作ったレコードを見つけて保存済みとして返す
       var mark = markKind ? requestMark_(dedupeKey) : '';
       if (mark) {
@@ -382,7 +404,14 @@ function runMutation_(user, action, spec, payload, requestId, auth) {
       commitContext_(ctx);
       if (result.eventId) {
         result.publication = publications[result.eventId];
-        result.detail = eventDetail_(ctx, result.eventId, reuse);
+        var delta = null;
+        if (beforeIndex && result.eventId === targetEventId) {
+          var opts = { noHistory: true };
+          var partial = eventDetail_(ctx, result.eventId, reuse, opts);
+          delta = compactDetail_(partial, beforeIndex, opts.index);
+          if (delta) result.detailDelta = delta;
+        }
+        if (!delta) result.detail = eventDetail_(ctx, result.eventId, reuse);
       }
       delete result.forceRepublish;
     }
