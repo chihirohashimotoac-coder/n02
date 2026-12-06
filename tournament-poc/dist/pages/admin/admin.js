@@ -475,6 +475,7 @@
       adminKey: '',
       google: null, // Google でログインしたセッション { session, email, expiresAt }
       staff: {}, // 管理パスワードでログインしたセッション { eventId: { session, expiresAt } }
+      lostInput: {}, // { 試合 ID: [{ name, value }] } 別のタブの保存などで欄がなくなり戻せなかった、予定・延期・特殊な結果の入力
       inputReview: {}, // { 試合 ID: true } 別の画面で試合が変わった後も残した、予定・延期・特殊な結果の入力（確かめるまで保存させない）
       boot: null,
       eventId: '',
@@ -1081,6 +1082,11 @@
     }
 
     /** 保存待ちの結果を重ねた試合の表示（サーバーの確定値は変えない。順位などは再計算しない） */
+    /** 試合の形式（形式・Best of・1 セットの Best of）が同じか（サーバーの sameMatchSpec_ と同じ） */
+    function sameSpec(a, b) {
+      return !!a && !!b && a.format === b.format && Number(a.bestOf) === Number(b.bestOf) && (a.format !== 'sets' || Number(a.setBestOf) === Number(b.setBestOf));
+    }
+
     function overlayMatch(m, e) {
       var p = e.payload;
       var spec = m.spec || { format: 'legs', bestOf: m.bestOf };
@@ -1126,7 +1132,9 @@
       return list.map(function (m) {
         if (!map[m.id]) return m;
         // サーバーの版が変わった（別の人の変更・前の試合の訂正で対戦者が変わったなど）: サーバーの内容を出し、入力は案内の中だけに出す
-        return map[m.id].rev === m.rev ? overlayMatch(m, map[m.id]) : Object.assign({}, m, { queued: map[m.id] });
+        var e = map[m.id];
+        // 版か形式が違う（形式の変更は版を変えない）: 入力した点数を今の形式で数えて見せない（案内の中だけに入力した単位で出す）
+        return e.rev === m.rev && (!e.payload.spec || sameSpec(e.payload.spec, m.spec)) ? overlayMatch(m, e) : Object.assign({}, m, { queued: e });
       });
     }
 
@@ -1553,6 +1561,21 @@
       queueRemove(e);
       // 結果が分からなかった保存待ち: サーバーの内容を読み直せるまで、その試合を入力させない（新しい要求で同じ結果を送らせない）
       if (unknown) holdUnsure(e.matchId);
+      if (keepInput && e.payload.spec) {
+        // 入力した後に試合の形式が変わった（または今の形式が分からない）: 別の単位の欄に点数を戻さない
+        var now = null;
+        if (state.detail && state.detail.event.id === e.eventId) {
+          state.detail.stages.forEach(function (st) {
+            stageMatches(st).forEach(function (mm) {
+              if (mm.id === e.matchId) now = mm;
+            });
+          });
+        }
+        if (!now || !sameSpec(e.payload.spec, now.spec)) {
+          keepInput = false;
+          toast('error', '入力した後にこの試合の形式（Best of など）が変わったため、入力欄には戻していません。今の形式で入力し直してください。');
+        }
+      }
       if (keepInput) {
         var x = e;
         var p = x.payload;
@@ -1579,6 +1602,11 @@
     function queueResend(e) {
       if (!queueStillThere(e)) return render(); // 別のタブで取り消された・保存済み
       e = queueRead(QUEUE_PREFIX + e.id); // 端末の今の内容（結果が分からなかった印 unsure を落とさない）
+      // 別のタブがもう送り始めた（manual でない）: 古いボタンで状態を書き換えない（送っている最中を「保存待ち」に戻さない）
+      if (!(e.state === 'retry' || e.state === 'unconfirmed') || !(e.manual || queueStalled[e.id])) {
+        paintQueue();
+        return render();
+      }
       e.manual = false;
       e.tries = 0;
       e.nextAt = 0;
@@ -2838,7 +2866,17 @@
         if (!key) return;
         if (keepAll && n === focused) active = key;
         var v = controlValue(n);
-        if (typeof n.tpocBase === 'string' && v !== null && v !== n.tpocBase) kept[key] = { value: v, base: n.tpocBase, rev: controlRev(n) };
+        if (typeof n.tpocBase === 'string' && v !== null && v !== n.tpocBase) {
+          kept[key] = { value: v, base: n.tpocBase, rev: controlRev(n) };
+          // 予定・延期・特殊な結果の欄: 描き直しで戻せなかったとき（欄がなくなった・その欄のサーバーの値が変わった）に見せる名前と値
+          if (keepAll && /^(sch|sp)-/.test(n.id || '')) {
+            var card0 = n.closest('.match-editor');
+            var lab = n.closest('label');
+            kept[key].mid = card0 ? card0.getAttribute('data-match-id') : '';
+            kept[key].name = n.getAttribute('aria-label') || n.getAttribute('placeholder') || (lab ? lab.textContent : '');
+            kept[key].shown = n.tagName === 'SELECT' && n.selectedIndex >= 0 ? n.options[n.selectedIndex].text : v;
+          }
+        }
       });
       renderInner();
       if (queueStore) pumpQueue();
@@ -2866,13 +2904,22 @@
             reviewNew = true;
           }
         }
+        if (k) k.seen = v;
         if (k && v === k.base && (controlRev(n) === k.rev || review)) {
+          k.restored = true;
           if (n.type === 'checkbox' || n.type === 'radio') n.checked = k.value === '1';
           else n.value = k.value;
           n.tpocBase = k.base;
           // 特殊な結果の種類: Leg の欄の表示を合わせる（ほかの欄のイベントは送らない。描き直しの中で描き直させない）
           if (n.tagName === 'SELECT' && n.id.indexOf('sp-') === 0) n.dispatchEvent(new win.Event('change'));
         } else n.tpocBase = v;
+      });
+      // 別のタブの保存などの描き直しで戻せなかった入力（欄がなくなった・サーバーの値が変わった）は、黙って捨てずに試合のカードに見せる
+      Object.keys(kept).forEach(function (key) {
+        var k = kept[key];
+        if (!k.mid || k.restored || k.seen === k.value) return;
+        (state.lostInput[k.mid] = state.lostInput[k.mid] || []).push({ name: k.name, value: k.shown });
+        reviewNew = true;
       });
       if (reviewNew) {
         // 確かめてもらう案内を出す（戻した値はそのまま残す）
@@ -4109,7 +4156,7 @@
         if (state.matchFilter !== 'all' && state.matchFilter !== sec.id) return;
         // 保存待ちの結果は重ねて表示する。保存できていない結果は「未確定のみ」でも出す（確かめてもらうため）
         var ms = withQueue(sec.matches, d.event.id).filter(function (m) {
-          if (state.statusFilter === 'open') return (m.status !== 'final' && m.status !== 'void' && m.status !== 'bye') || state.editing[m.id] || !!m.queued || staleDraftOf(m);
+          if (state.statusFilter === 'open') return (m.status !== 'final' && m.status !== 'void' && m.status !== 'bye') || state.editing[m.id] || !!m.queued || staleDraftOf(m) || !!state.lostInput[m.id];
           if (state.statusFilter === 'final') return m.status === 'final' || m.status === 'bye';
           return true;
         });
@@ -4229,6 +4276,10 @@
       button.addEventListener('click', function () {
         var list = current.slice();
         if (list.length < 2) return;
+        // 押した時点の下書き。送るまで・応答までに書き換えた下書きは、保存後も消さない（別の画面で変わった下書きとして確かめてもらう）
+        list.forEach(function (c) {
+          c.draft = state.drafts[c.m.id];
+        });
         // 保存待ちの方式でも、まとめて確定は従来どおり 1 回の要求で送って応答を待つ（1 件でも成り立たなければ何も保存しない。
         // 先に押した 1 試合ずつの保存待ちがあれば、それを保存し終えてから送る（runMutation））
         invalidateAdvPreview();
@@ -4237,7 +4288,8 @@
         }).then(function (data) {
           if (!data) return;
           list.forEach(function (c) {
-            delete state.drafts[c.m.id];
+            var dr = state.drafts[c.m.id];
+            if (dr && c.draft && dr.p1 === c.draft.p1 && dr.p2 === c.draft.p2 && dr.l1 === c.draft.l1 && dr.l2 === c.draft.l2) delete state.drafts[c.m.id];
           });
           render();
         });
@@ -4406,6 +4458,16 @@
       ]);
     }
 
+    /** 別の画面で試合が変わって欄に戻せなかった入力（延期の理由・特殊な結果の理由など）: 値を見せて、入力し直すか閉じてもらう */
+    function lostInputNote(m) {
+      var lost = state.lostInput[m.id];
+      if (!lost || !lost.length) return null;
+      return el('div', { className: 'match-editor__queue-box', role: 'alert' }, [
+        el('p', { className: 'error small', text: 'この試合が別の画面で変わったため、入力しかけた値を欄に戻せませんでした（保存していません）: ' + lost.map(function (x) { return x.name.trim() + '「' + x.value + '」'; }).join('、') + '。今の内容を確かめて、必要なら入力し直してください。' }),
+        el('div', { className: 'btn-row' }, [el('button', { className: 'btn btn--small', type: 'button', text: '閉じる', onClick: function () { delete state.lostInput[m.id]; render(); } })]),
+      ]);
+    }
+
     /** 別の画面で試合が変わった後も残した予定・特殊な結果の入力: 確かめるまで保存させない */
     function inputReviewNote(m) {
       if (!state.inputReview[m.id]) return null;
@@ -4434,7 +4496,7 @@
         el('span', { className: 'status status--' + m.status, text: MATCH_STATUS_LABEL[m.status] || m.status }),
       ]);
       // 不戦・実施なし・相手未確定になった試合にも、保存できていない保存待ちの案内と取り消しを出す（前の試合の訂正などで変わった）
-      var stray = m.queued ? queueNote(m.queued).body : null;
+      var stray = el('div', null, [m.queued ? queueNote(m.queued).body : null, lostInputNote(m)]);
       if (m.status === 'bye') {
         return el('article', { className: 'match-editor match-editor--bye', 'data-match-id': m.id }, [meta, stray, el('p', { className: 'muted', text: m.p1.name + ' は不戦（Bye）です。勝ち点は段階の設定（不戦の点）で数えます。' })]);
       }
@@ -4553,6 +4615,7 @@
       return el('article', { className: 'match-editor match-editor--' + m.status + (q ? ' match-editor--queued' : ''), 'data-match-id': m.id, 'data-rev': String(m.rev), 'data-queue-state': m.queued ? m.queued.state : null }, [
         meta,
         q ? q.body : null,
+        lostInputNote(m),
         el('div', { className: 'match-editor__row' }, [
           el('label', { className: 'match-editor__player' }, [el('span', { text: m.p1.name }), p1]),
           el('span', { className: 'match-editor__vs', text: 'vs' }),

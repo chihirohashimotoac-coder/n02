@@ -1331,3 +1331,102 @@ test('「未確定のみ」の表示で別のタブが確定した試合も、�
   await cardB.getByRole('alert').getByRole('button', { name: '捨てる' }).click();
   await expect(cardB).toHaveCount(0);
 });
+
+test('入力した後に試合の形式が変わった保存待ち: 今の形式で数えて見せず、「入力し直す」でも別の単位の欄に点数を戻さない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  expect(m1.spec.format).toBe('legs');
+  // セット制だったときに入れた結果（3-2 セット・Leg 6-7）。その後に段階の形式が Leg 制に変わり、サーバーが拒んだ
+  const entry = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 1, message: 'この試合の形式（Best of など）が別の画面で変わりました。', createdAt: Date.now(), id: 'spec-changed-request-0001', matchId: m1.id, rev: m1.rev, state: 'conflict', payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Sets: '3', p2Sets: '2', p1Legs: '6', p2Legs: '7', spec: { format: 'sets', bestOf: 5, setBestOf: 3 } } };
+  await page.addInitScript((e) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
+  }, entry);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  await expect(card(1).getByRole('alert')).toContainText('3-2 セット');
+  await expect(card(1).locator('.match-editor__winner')).toHaveCount(0);
+  await expect(card(1).locator('input').nth(0)).not.toHaveValue('6');
+  await card(1).getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await expect(page.locator('#toast')).toContainText('形式（Best of など）が変わったため');
+  await expect(card(1).locator('input').nth(0)).toBeEnabled();
+  await expect(card(1).locator('input').nth(0)).not.toHaveValue('3');
+});
+
+test('別のタブがもう送り始めた保存待ち: 古い「同じ操作としてもう一度送る」を押しても、送っている状態を書き換えない', async ({ page, context, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const entry = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 6, message: '混み合っています。', createdAt: Date.now(), id: 'stale-resend-request-0001', matchId: m1.id, rev: m1.rev, state: 'retry', manual: true, payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1' } };
+  await page.addInitScript((e) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
+  }, entry);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  const resend = card(1).getByRole('alert').getByRole('button', { name: '同じ操作としてもう一度送る' });
+  await expect(resend).toBeVisible();
+  await context.setOffline(true); // このタブからは送らない（端末の状態だけを見る）
+  // 別のタブが同じ requestId で送り始めた（このタブはまだ描き直していない）
+  await page.evaluate((k) => {
+    const e = JSON.parse(localStorage.getItem(k));
+    localStorage.setItem(k, JSON.stringify({ ...e, state: 'sending', manual: false }));
+  }, 'tpoc-q:' + entry.id);
+  await resend.click();
+  expect(await page.evaluate((k) => JSON.parse(localStorage.getItem(k)).state, 'tpoc-q:' + entry.id)).toBe('sending');
+  await context.setOffline(false);
+});
+
+test('別のタブがその試合を確定して延期・特殊な結果の欄がなくなっても、入力しかけた理由を黙って捨てずにカードに見せる', async ({ context, request }) => {
+  const sample = await publishedSample(request);
+  const a = await context.newPage();
+  const b = await context.newPage();
+  for (const p of [a, b]) await routeAppsScript(p, request);
+  const tabA = await openGroupD(a, request, sample);
+  const tabB = await openGroupD(b, request, sample, false);
+  await tabB.card(0).getByRole('button', { name: '予定・延期' }).click();
+  await tabB.card(0).getByLabel('理由（運営画面だけに表示）').fill('会場の都合');
+  await tabB.card(0).getByRole('button', { name: '不戦勝・棄権・失格' }).click();
+  await tabB.card(0).getByPlaceholder('理由（必須。運営画面だけに表示）').fill('体調不良');
+  await tabA.card(0).locator('input').nth(0).fill('3');
+  await tabA.card(0).locator('input').nth(1).fill('0');
+  await tabA.card(0).getByRole('button', { name: '確定', exact: true }).click();
+  await waitSaved(a);
+  const cardB = b.locator(`.match-editor[data-match-id="${tabB.ids[0]}"]`);
+  await expect(cardB.locator('.status')).toHaveText('確定済み');
+  const box = cardB.getByRole('alert').filter({ hasText: '欄に戻せませんでした' });
+  await expect(box).toContainText('会場の都合');
+  await expect(box).toContainText('体調不良');
+  await box.getByRole('button', { name: '閉じる' }).click();
+  await expect(box).toHaveCount(0);
+});
+
+test('まとめて確定が保存待ちを待つ間に書き換えた下書きは、まとめて確定の後も消さずに確かめてもらう', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  let release;
+  const gate = new Promise((r) => (release = r));
+  await interceptSaves(page, request, async ({ body, pass }) => {
+    if (body.action === 'saveMatchResult') await gate;
+    await pass();
+  });
+  const { ids, card } = await openGroupD(page, request, sample);
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('2');
+  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  for (const i of [1, 2]) {
+    await card(i).locator('input').nth(0).fill('3');
+    await card(i).locator('input').nth(1).fill('1');
+  }
+  await page.locator('.batch-bar').getByRole('button').click();
+  await expect(page.locator('#busy-indicator')).toHaveText('試合結果の保存を待っています…');
+  // 送る前に書き換える
+  await card(2).locator('input').nth(0).fill('0');
+  await card(2).locator('input').nth(1).fill('3');
+  release();
+  await expect(page.getByText('2 試合の結果を確定しました。').last()).toBeVisible();
+  const saved = await serverMatch(request, sample, ids[2]);
+  expect([saved.p1.legs, saved.p2.legs]).toEqual([3, 1]); // 押した時点の内容
+  await expect(card(2).getByRole('alert')).toContainText('入力しかけた結果（0-3）');
+});
