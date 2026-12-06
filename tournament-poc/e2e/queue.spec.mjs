@@ -1430,3 +1430,59 @@ test('まとめて確定が保存待ちを待つ間に書き換えた下書き�
   expect([saved.p1.legs, saved.p2.legs]).toEqual([3, 1]); // 押した時点の内容
   await expect(card(2).getByRole('alert')).toContainText('入力しかけた結果（0-3）');
 });
+
+test('「入力し直す」で戻した下書きの後に試合の形式が変わった: 別の単位の欄に戻さず、値を見せて捨ててもらう', async ({ page, request }) => {
+  await reset(request, { configured: true });
+  await adminCall(request, 'initializeStorage');
+  const auth = await loginSession(request, ORGANIZER);
+  const id = (await adminCall(request, 'createEvent', { name: '形式の変更', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }, auth)).data.eventId;
+  await adminCall(request, 'addPlayers', { eventId: id, names: ['選手A', '選手B', '選手C'] }, auth);
+  let d = (await adminCall(request, 'eventDetail', { eventId: id }, auth)).data;
+  await adminCall(request, 'autoAssign', { eventId: id, stageId: d.stages[0].id }, auth);
+  await adminCall(request, 'generateMatches', { eventId: id, stageId: d.stages[0].id }, auth);
+  d = (await adminCall(request, 'eventDetail', { eventId: id }, auth)).data;
+  const m = d.stages[0].groups[0].matches[0];
+  const entry = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: id, okMessage: '', tries: 1, message: '入力を確かめてください。', createdAt: Date.now(), id: 'draft-spec-request-0001', matchId: m.id, rev: m.rev, state: 'failed', payload: { matchId: m.id, rev: m.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '2', spec: m.spec } };
+  await page.addInitScript((e) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
+  }, entry);
+  await routeAppsScript(page, request);
+  await fakeGoogle(page, request, ORGANIZER);
+  await page.goto(`${ADMIN_PAGE}#e=${id}`);
+  await googleLogin(page);
+  await page.getByRole('button', { name: '試合結果', exact: true }).click();
+  await page.getByRole('button', { name: 'すべての状態', exact: true }).click();
+  const card = page.locator(`.match-editor[data-match-id="${m.id}"]`);
+  await card.getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await expect(card.locator('input').nth(0)).toHaveValue('3');
+  // 別の画面で段階の形式を変える
+  const st = (await adminCall(request, 'eventDetail', { eventId: id }, auth)).data.stages[0];
+  expect((await adminCall(request, 'updateStage', { stageId: st.id, rev: st.rev, rule: { format: 'sets', bestOf: 3, setBestOf: 3 } }, auth)).ok).toBe(true);
+  await page.getByRole('button', { name: '最新に更新' }).click();
+  await expect(card.getByRole('alert')).toContainText('形式（Best of など）が変わったため、入力欄には戻せません');
+  await expect(card.getByRole('button', { name: '入力欄に戻す' })).toHaveCount(0);
+  await expect(card.locator('input').nth(0)).not.toHaveValue('3');
+});
+
+test('入力しかけた試合が別の画面で削除された: 戻せなかった延期の理由を「試合が見つからない入力」に出す', async ({ page, context, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  await card(0).getByRole('button', { name: '予定・延期' }).click();
+  await card(0).getByLabel('理由（運営画面だけに表示）').fill('会場の都合');
+  // 別の端末でグループD の対戦カードを削除する
+  expect((await adminCall(request, 'clearMatches', { eventId: sample.event.id, groupId: sample.groups[3].id }, sample.auth)).ok).toBe(true);
+  // 別のタブの保存待ちが保存できた（このタブは後ろで読み直す）
+  const other = await context.newPage();
+  await other.goto(ADMIN_PAGE);
+  await other.evaluate((e) => {
+    localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
+    localStorage.removeItem('tpoc-q:' + e.id);
+  }, { v: 1, seq: 1, id: 'peer-saved-request-0001', actor: 'g#' + '0'.repeat(32), eventId: sample.event.id, matchId: 'x', rev: 1, state: 'sending', payload: { matchId: 'x' } });
+  const box = page.locator('.panel').filter({ hasText: '試合が見つからない入力' });
+  await expect(box).toContainText('会場の都合');
+  await box.getByRole('button', { name: '閉じる' }).click();
+  await expect(box).toHaveCount(0);
+});

@@ -1587,10 +1587,10 @@
           // 特殊な結果: 種類・勝者・理由・Leg を特殊な結果の欄に戻す
           state.specialOpen[x.matchId] = true;
           state.editing[x.matchId] = true; // 確定済みの試合の訂正なら、訂正の欄を開いたままにする
-          state.specialDraft[x.matchId] = { actor: x.actor, rev: x.rev, type: p.resultType, winner: String(p.winnerSide || 1), note: p.note || '', l1: str(p.p1Legs), l2: str(p.p2Legs) };
+          state.specialDraft[x.matchId] = { actor: x.actor, rev: x.rev, spec: p.spec, type: p.resultType, winner: String(p.winnerSide || 1), note: p.note || '', l1: str(p.p1Legs), l2: str(p.p2Legs) };
         } else {
           state.editing[x.matchId] = true; // 確定済みの試合の訂正なら、訂正の欄を開く（閉じた欄では下書きが捨てられる）
-          state.drafts[x.matchId] = { actor: draftOwner(), rev: x.rev, fromQueue: true, p1: str(sets ? p.p1Sets : p.p1Legs), p2: str(sets ? p.p2Sets : p.p2Legs), l1: sets ? str(p.p1Legs) : '', l2: sets ? str(p.p2Legs) : '' };
+          state.drafts[x.matchId] = { actor: draftOwner(), rev: x.rev, spec: p.spec, fromQueue: true, p1: str(sets ? p.p1Sets : p.p1Legs), p2: str(sets ? p.p2Sets : p.p2Legs), l1: sets ? str(p.p1Legs) : '', l2: sets ? str(p.p2Legs) : '' };
         }
       }
       paintQueue();
@@ -2918,7 +2918,7 @@
       Object.keys(kept).forEach(function (key) {
         var k = kept[key];
         if (!k.mid || k.restored || k.seen === k.value) return;
-        (state.lostInput[k.mid] = state.lostInput[k.mid] || []).push({ name: k.name, value: k.shown });
+        (state.lostInput[k.mid] = state.lostInput[k.mid] || []).push({ actor: draftOwner(), eventId: state.detail ? state.detail.event.id : '', name: k.name, value: k.shown });
         reviewNew = true;
       });
       if (reviewNew) {
@@ -4133,6 +4133,15 @@
           return queueNote(Object.assign({}, e, { manual: true, message: e.message || 'この保存待ちの試合が見つかりません（組み合わせの作り直しなど）。' })).body;
         }))));
       }
+      // 試合がなくなった（対戦カードの削除など）ために、戻せなかった入力を出す場所がないもの
+      var lostOrphans = Object.keys(state.lostInput).filter(function (id) {
+        return !known[id] && lostFor(id).length;
+      });
+      if (lostOrphans.length) {
+        wrap.appendChild(el('section', { className: 'panel' }, [el('h3', { text: '試合が見つからない入力（' + lostOrphans.length + ' 試合）' })].concat(lostOrphans.map(function (id) {
+          return lostInputBox(id, 'この試合が別の画面で削除されたため');
+        }))));
+      }
       var filters = el('div', { className: 'panel panel--tight' });
       var sc = stageChips();
       if (sc) filters.appendChild(sc);
@@ -4156,7 +4165,7 @@
         if (state.matchFilter !== 'all' && state.matchFilter !== sec.id) return;
         // 保存待ちの結果は重ねて表示する。保存できていない結果は「未確定のみ」でも出す（確かめてもらうため）
         var ms = withQueue(sec.matches, d.event.id).filter(function (m) {
-          if (state.statusFilter === 'open') return (m.status !== 'final' && m.status !== 'void' && m.status !== 'bye') || state.editing[m.id] || !!m.queued || staleDraftOf(m) || !!state.lostInput[m.id];
+          if (state.statusFilter === 'open') return (m.status !== 'final' && m.status !== 'void' && m.status !== 'bye') || state.editing[m.id] || !!m.queued || staleDraftOf(m) || lostFor(m.id).length > 0;
           if (state.statusFilter === 'final') return m.status === 'final' || m.status === 'bye';
           return true;
         });
@@ -4237,7 +4246,7 @@
       var out = [];
       withQueue(stageMatches(st), state.detail.event.id).forEach(function (m) {
         var dr = state.drafts[m.id];
-        if (!dr || dr.actor !== draftOwner() || heldUnsure(m.id) || dr.rev !== m.rev || m.storedStatus === 'final' || m.queued || m.status === 'pending' || m.status === 'bye' || m.status === 'void' || state.editing[m.id]) return;
+        if (!dr || dr.actor !== draftOwner() || heldUnsure(m.id) || dr.rev !== m.rev || (dr.spec && !sameSpec(dr.spec, m.spec)) || m.storedStatus === 'final' || m.queued || m.status === 'pending' || m.status === 'bye' || m.status === 'void' || state.editing[m.id]) return;
         var spec = m.spec || { format: 'legs', bestOf: m.bestOf };
         if (spec.format === 'fixed') {
           if (checkFixed('final', dr.p1.trim(), dr.p2.trim(), spec.bestOf)) return;
@@ -4414,9 +4423,14 @@
         type.value = back.type;
         winner.value = back.winner;
         note.value = back.note;
-        l1.value = back.l1;
-        l2.value = back.l2;
-        if (back.rev !== m.rev) backNote = el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力を戻しました。その後にこの試合の結果が変わっています。今の結果と対戦者を確かめてから確定してください。' });
+        if (back.spec && !sameSpec(back.spec, m.spec)) {
+          // 形式が変わった: その時点の Leg 数（形式で意味が変わる）は戻さない
+          backNote = el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力を戻しました。その後にこの試合の形式（Best of など）が変わったため、その時点の Leg 数は戻していません。今の形式で確かめてから確定してください。' });
+        } else {
+          l1.value = back.l1;
+          l2.value = back.l2;
+        }
+        if (!backNote && back.rev !== m.rev) backNote = el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力を戻しました。その後にこの試合の結果が変わっています。今の結果と対戦者を確かめてから確定してください。' });
       }
       var syncType = function () {
         legsRow.hidden = type.value === 'walkover';
@@ -4460,11 +4474,24 @@
 
     /** 別の画面で試合が変わって欄に戻せなかった入力（延期の理由・特殊な結果の理由など）: 値を見せて、入力し直すか閉じてもらう */
     function lostInputNote(m) {
-      var lost = state.lostInput[m.id];
-      if (!lost || !lost.length) return null;
+      return lostInputBox(m.id, 'この試合が別の画面で変わったため');
+    }
+
+    /** 戻せなかった入力のうち、今の人・開いている大会の分（ほかのアカウントの入力は見せない） */
+    function lostFor(matchId) {
+      var me = draftOwner();
+      var ev = state.detail ? state.detail.event.id : '';
+      return (state.lostInput[matchId] || []).filter(function (x) {
+        return x.actor === me && x.eventId === ev;
+      });
+    }
+
+    function lostInputBox(matchId, why) {
+      var lost = lostFor(matchId);
+      if (!lost.length) return null;
       return el('div', { className: 'match-editor__queue-box', role: 'alert' }, [
-        el('p', { className: 'error small', text: 'この試合が別の画面で変わったため、入力しかけた値を欄に戻せませんでした（保存していません）: ' + lost.map(function (x) { return x.name.trim() + '「' + x.value + '」'; }).join('、') + '。今の内容を確かめて、必要なら入力し直してください。' }),
-        el('div', { className: 'btn-row' }, [el('button', { className: 'btn btn--small', type: 'button', text: '閉じる', onClick: function () { delete state.lostInput[m.id]; render(); } })]),
+        el('p', { className: 'error small', text: why + '、入力しかけた値を欄に戻せませんでした（保存していません）: ' + lost.map(function (x) { return x.name.trim() + '「' + x.value + '」'; }).join('、') + '。今の内容を確かめて、必要なら入力し直してください。' }),
+        el('div', { className: 'btn-row' }, [el('button', { className: 'btn btn--small', type: 'button', text: '閉じる', onClick: function () { delete state.lostInput[matchId]; render(); } })]),
       ]);
     }
 
@@ -4480,7 +4507,7 @@
     /** 別の画面で試合が変わった後に残っている、今の人の下書き（確かめて戻すか捨ててもらうまでカードを残す） */
     function staleDraftOf(m) {
       var dr = state.drafts[m.id];
-      return !!(dr && dr.actor === draftOwner() && dr.rev !== m.rev && m.status !== 'pending' && m.status !== 'bye' && m.status !== 'void');
+      return !!(dr && dr.actor === draftOwner() && (dr.rev !== m.rev || (dr.spec && !sameSpec(dr.spec, m.spec))) && m.status !== 'pending' && m.status !== 'bye' && m.status !== 'void');
     }
 
     function renderMatchEditor(m) {
@@ -4519,13 +4546,15 @@
         draft = null;
       }
       // 保存できなかった入力を「入力し直す」で戻した下書きは、その後に試合が変わっても捨てない（知らせて確かめてもらう）
-      var staleBack = !!(draft && draft.fromQueue && draft.rev !== m.rev && !locked);
+      // 入力した後に試合の形式（Best of など）が変わった下書き: 別の単位の欄に戻さない（値を見せて捨ててもらう）
+      var specGone = !!(draft && draft.spec && !sameSpec(draft.spec, m.spec));
+      var staleBack = !!(draft && !specGone && draft.fromQueue && draft.rev !== m.rev && !locked);
       // 保存待ち（別のタブの分を含む）で止めている間は、下書きを消さずに残す（表示には使わない）
       var reviewDraft = null;
       if (queuedLock) draft = null;
-      else if (draft && !staleBack && (draft.rev !== m.rev || locked)) {
+      else if (draft && (specGone || (!staleBack && (draft.rev !== m.rev || locked)))) {
         // 別の画面で更新された試合の下書きは黙って捨てない（対戦者が変わったかもしれない）。入力欄には出さず、確かめて戻すか捨ててもらう
-        if (draft.rev !== m.rev) reviewDraft = draft;
+        if (specGone || draft.rev !== m.rev) reviewDraft = draft;
         else delete state.drafts[m.id]; // 確定済みの試合の訂正を閉じた
         draft = null;
       }
@@ -4546,7 +4575,7 @@
       var onInput = function () {
         var prev = state.drafts[m.id];
         // 入力した人・戻した入力の印は、編集しても残す
-        state.drafts[m.id] = { actor: draftOwner(), fromQueue: !!(prev && prev.fromQueue), rev: m.rev, p1: p1.value, p2: p2.value, l1: l1 ? l1.value : '', l2: l2 ? l2.value : '' };
+        state.drafts[m.id] = { actor: draftOwner(), fromQueue: !!(prev && prev.fromQueue), rev: m.rev, spec: m.spec, p1: p1.value, p2: p2.value, l1: l1 ? l1.value : '', l2: l2 ? l2.value : '' };
         draftMark.hidden = false;
         if (batchUi) batchUi();
       };
@@ -4631,9 +4660,9 @@
         staleBack ? el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力を戻しました。その後にこの試合の結果が変わっています。今の結果と対戦者を確かめてから保存してください。' }) : null,
         reviewDraft
           ? el('div', { className: 'match-editor__queue-box', role: 'alert' }, [
-              el('p', { className: 'error small', text: 'この画面で入力しかけた結果（' + (reviewDraft.p1 || '—') + '-' + (reviewDraft.p2 || '—') + '）は、その後にこの試合が別の画面で変わったため入力欄から外しました。今の対戦者と結果を確かめてから、入力欄に戻すか捨ててください。' }),
+              el('p', { className: 'error small', text: 'この画面で入力しかけた結果（' + (reviewDraft.p1 || '—') + '-' + (reviewDraft.p2 || '—') + '）は、その後にこの試合が別の画面で変わったため入力欄から外しました。' + (specGone ? 'この試合の形式（Best of など）が変わったため、入力欄には戻せません。今の形式で入力し直してください。' : '今の対戦者と結果を確かめてから、入力欄に戻すか捨ててください。') }),
               el('div', { className: 'btn-row' }, [
-                el('button', { className: 'btn btn--small', type: 'button', text: '入力欄に戻す', onClick: function () { reviewDraft.rev = m.rev; if (m.storedStatus === 'final') state.editing[m.id] = true; render(); } }),
+                specGone ? null : el('button', { className: 'btn btn--small', type: 'button', text: '入力欄に戻す', onClick: function () { reviewDraft.rev = m.rev; if (m.storedStatus === 'final') state.editing[m.id] = true; render(); } }),
                 el('button', { className: 'btn btn--small btn--ghost', type: 'button', text: '捨てる', onClick: function () { delete state.drafts[m.id]; render(); } }),
               ]),
             ])

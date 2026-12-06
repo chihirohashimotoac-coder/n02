@@ -6183,9 +6183,11 @@ function actionUpdateRule_(ctx, payload) {
   var spec = parseRuleInput_(payload.rule || { format: rule.format === RULE_FORMAT.BEST_OF_SETS ? 'sets' : 'legs', bestOf: payload.bestOf, setBestOf: rule.set_best_of, provisional: payload.provisional });
   assertRuleChangeAllowed_(bundle, rule, spec);
   var before = plain_(rule);
+  var specsBefore = matchSpecs_(bundle);
   applyRule_(rule, spec, ctx.now);
   rule.rev = (rule.rev || 0) + 1;
   updateRecord_(rules, rule);
+  bumpChangedSpecs_(ctx, bundle, specsBefore);
   recordHistory_(ctx, 'rule.update', 'Rule', rule.rule_id, eventId, before, plain_(rule));
   return { eventId: eventId };
 }
@@ -6483,6 +6485,7 @@ function actionUpdateStage_(ctx, payload) {
   var matches = stageMatchesOf_(bundle, stage);
   var started = matches.some(matchStarted_);
   var before = plain_(stage);
+  var specsBefore = matchSpecs_(bundle);
   var changed = [];
   var set = function (key, value) {
     cfg[key] = value;
@@ -6645,6 +6648,7 @@ function actionUpdateStage_(ctx, payload) {
     }
   }
   saveStage_(ctx, stage, cfg, changed);
+  bumpChangedSpecs_(ctx, bundle, specsBefore);
   recordHistory_(ctx, 'stage.update', 'Stage', stage.stage_id, stage.event_id, before, plain_(stage));
   return { eventId: stage.event_id, stageId: stage.stage_id, started: started };
 }
@@ -8456,6 +8460,30 @@ function sameMatchSpec_(sent, spec) {
   if (!sent || typeof sent !== 'object' || !spec) return false;
   if (sent.format !== spec.format || Number(sent.bestOf) !== Number(spec.bestOf)) return false;
   return spec.format !== 'sets' || Number(sent.setBestOf) === Number(spec.setBestOf);
+}
+
+/** 大会の試合ごとの形式（matchSpec_）。形式の変更の前に取っておく */
+function matchSpecs_(bundle) {
+  var out = {};
+  bundle.matches.forEach(function (m) {
+    out[m.match_id] = JSON.stringify(matchSpec_(bundle, m));
+  });
+  return out;
+}
+
+/**
+ * 形式（Best of など）の変更では試合の行は変わらない。形式が変わった試合の版（rev）を上げて、変更の前に表示した版で
+ * 入れた結果（保存待ち・下書き・まとめて確定）を版の照合で拒む（古い形式の点数を新しい形式で数えない）。
+ * 形式を変えられるのは結果のない試合だけ（assertRuleChangeAllowed_・ラウンドの Best of の確かめ）なので、書き換えるのは版と更新日時だけ
+ */
+function bumpChangedSpecs_(ctx, bundle, before) {
+  var table = ctx.table('Matches');
+  bundle.matches.forEach(function (m) {
+    if (JSON.stringify(matchSpec_(bundle, m)) === before[m.match_id]) return;
+    m.rev = (m.rev || 0) + 1;
+    m.updated_at = ctx.now;
+    updateRecord_(table, m);
+  });
 }
 
 // ---- 06b_ops.js ----
