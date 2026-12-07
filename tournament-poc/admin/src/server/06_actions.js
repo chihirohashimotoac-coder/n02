@@ -779,7 +779,8 @@ function queueOwner_(sub) {
 function actionStaffLogin_(ctx, payload) {
   var event = verifyStaffPassword_(ctx, payload.eventId, payload.password);
   var issued = issueSession_({ kind: 'staff', eventId: event.event_id, passStamp: staffPassStamp_(event) });
-  return { session: issued.session, expiresAt: issued.expiresAt, eventId: event.event_id };
+  // owner: 運営画面の保存待ちの持ち主の印。管理パスワードを変えると（塩が変わり）変わる。パスワード・塩そのものは含まない
+  return { session: issued.session, expiresAt: issued.expiresAt, eventId: event.event_id, owner: md5Hex_('tpoc-queue-staff\n' + staffPassStamp_(event)) };
 }
 
 function actionLogout_(ctx, payload) {
@@ -3190,10 +3191,15 @@ function matchSpecs_(bundle) {
  */
 function bumpChangedSpecs_(ctx, bundle, before) {
   var table = ctx.table('Matches');
+  var bumped = false;
   bundle.matches.forEach(function (m) {
     if (JSON.stringify(matchSpec_(bundle, m)) === before[m.match_id]) return;
     m.rev = (m.rev || 0) + 1;
     m.updated_at = ctx.now;
     updateRecord_(table, m);
+    bumped = true;
   });
+  // Codex 監査 B-8: 版を形式（Rules・Stages）より先に書く。途中で止まっても「新しい形式で古い版」を残さない
+  // （版だけ上がった状態は、古い版の入力を拒むだけで誤った結果にはならない）
+  if (bumped) ctx.commitFirst = (ctx.commitFirst || []).concat(['Matches']);
 }

@@ -67,3 +67,22 @@ test('互換の updateRule（大会の既定ルール）で形式を変えても
   const after = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches.find((x) => x.id === m.id);
   assert.equal(after.rev, m.rev + 1);
 });
+
+test('形式の変更が書き込みの途中で止まっても、新しい形式と古い版の組み合わせを残さない（試合の版を先に書く）', () => {
+  for (const sheet of ['Matches', 'Stages']) {
+    const { p, id, st } = setup();
+    const before = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches;
+    p.store.failSheets = [sheet];
+    const res = p.call('updateStage', { stageId: st.id, rev: st.rev, rule: { format: 'legs', bestOf: 13 } });
+    p.store.failSheets = [];
+    assert.equal(res.ok, false, sheet);
+    const d = p.ok('eventDetail', { eventId: id });
+    const now = d.stages[0].groups[0].matches;
+    const changed = now[0].spec.format !== 'sets';
+    const bumped = now.every((x) => x.rev === before.find((y) => y.id === x.id).rev + 1);
+    assert.ok(!changed || bumped, `${sheet}: 形式が変わったのに版が上がっていない`);
+    // 変更の前に表示した版での Sets の結果（まとめて確定）は、新しい形式で数えられない
+    const batch = p.call('saveMatchResults', { eventId: id, results: before.slice(0, 2).map((x) => ({ matchId: x.id, rev: x.rev, p1Sets: 3, p2Sets: 2, p1Legs: 6, p2Legs: 7 })) });
+    if (batch.ok) assert.equal(changed, false, `${sheet}: 新しい形式で古い入力を保存した`);
+  }
+});

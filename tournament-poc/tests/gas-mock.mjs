@@ -61,7 +61,7 @@ class FakeRange {
   }
   setValues(values) {
     const s = this.sheet;
-    if (s.book.store.failWrites) throw new Error('Service Spreadsheets failed (simulated)');
+    if (s.book.store.failWrites || s.book.store.failSheets.includes(s.name)) throw new Error('Service Spreadsheets failed (simulated)');
     if (!Array.isArray(values) || values.length !== this.numRows) throw new Error('row count mismatch');
     values.forEach((line) => {
       if (!Array.isArray(line) || line.length !== this.numCols) throw new Error('column count mismatch');
@@ -148,7 +148,7 @@ class FakeSheet {
     return this;
   }
   deleteRows(r, n) {
-    if (this.book.store.failWrites) throw new Error('Service Spreadsheets failed (simulated)');
+    if (this.book.store.failWrites || this.book.store.failSheets.includes(this.name)) throw new Error('Service Spreadsheets failed (simulated)');
     // 実際のスプレッドシートと同じく、固定行以外をすべて消そうとするとエラーにする
     if (n >= this.maxRows - 1) throw new Error('Sorry, it is not possible to delete all non-frozen rows.');
     this.book.store.stats.writes++;
@@ -158,7 +158,7 @@ class FakeSheet {
     return this;
   }
   deleteRow(r) {
-    if (this.book.store.failWrites) throw new Error('Service Spreadsheets failed (simulated)');
+    if (this.book.store.failWrites || this.book.store.failSheets.includes(this.name)) throw new Error('Service Spreadsheets failed (simulated)');
     this.book.store.stats.writes++;
     this.rows.splice(r - 1, 1);
     this.formats.splice(r - 1, 1);
@@ -175,7 +175,7 @@ class FakeSheet {
   }
   /** 同じ（または別の）スプレッドシートに複製する。名前は「〜のコピー」 */
   copyTo(book) {
-    if (this.book.store.failWrites) throw new Error('Service Spreadsheets failed (simulated)');
+    if (this.book.store.failWrites || this.book.store.failSheets.includes(this.name)) throw new Error('Service Spreadsheets failed (simulated)');
     const copy = new FakeSheet(book, 'Copy of ' + this.name, this.maxRows, this.maxCols);
     copy.rows = this.rows.map((r) => r.map((v) => (v instanceof Date ? new Date(v.getTime()) : v)));
     copy.formats = this.formats.map((r) => r.slice());
@@ -219,6 +219,8 @@ export function createStore() {
     stats: { reads: 0, writes: 0, opens: 0, cellsRead: 0, cellsWritten: 0, charsRead: 0 },
     failOpen: false,
     failWrites: false,
+    // 指定した名前のシートへの書き込みだけを失敗させる（書く順の途中で止まったときの試験）
+    failSheets: [],
     defaultMaxRows: 1000,
     add(id = SPREADSHEET_ID, name = 'Tournament PoC') {
       const book = new FakeSpreadsheet(store, id, name);

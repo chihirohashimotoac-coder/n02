@@ -167,3 +167,31 @@ test('版番号で守られた操作は従来どおり: キャッシュが消え
   assert.equal(again.ok, false);
   assert.ok(['CONFLICT', 'ALREADY_FINAL'].includes(again.error.code), again.error.code);
 });
+
+// Codex 監査 B-8: 結果の分からない保存待ちを取り消すときは、同じ requestId で取り消しを問い合わせる。
+// まだ届いていない要求は後から届いても実行しない。実行済みなら実行済みと答える（新しい requestId で入れ直させない）
+test('保存の取り消しの問い合わせ: 届く前なら後の同じ要求を実行せず、実行済みなら executed と答える。保存以外は取り消せない', () => {
+  const p = setupPair();
+  p.ok('initializeStorage');
+  const id = p.ok('createEvent', { name: '取り消し', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }).eventId;
+  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] });
+  const st = p.ok('eventDetail', { eventId: id }).stages[0];
+  p.ok('autoAssign', { eventId: id, stageId: st.id });
+  p.ok('generateMatches', { eventId: id, stageId: st.id });
+  const [m1, m2] = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches;
+  const save = (m) => ({ matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 });
+  // 1) 取り消しが先に届いた: 後から届いた元の要求は実行しない
+  assert.deepEqual(p.ok('saveMatchResult', save(m1), { requestId: 'cancel-first-000001', request: { cancel: true } }), { cancelled: true, partial: false });
+  const late = p.ok('saveMatchResult', save(m1), { requestId: 'cancel-first-000001' });
+  assert.equal(late.cancelled, true);
+  const find = (m) => p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches.find((x) => x.id === m.id);
+  assert.equal(find(m1).status, 'scheduled');
+  // 2) 元の要求が実行済み: 取り消しの問い合わせは executed と答え、何も変えない
+  p.ok('saveMatchResult', save(m2), { requestId: 'cancel-after-000001' });
+  assert.deepEqual(p.ok('saveMatchResult', save(m2), { requestId: 'cancel-after-000001', request: { cancel: true } }), { executed: true });
+  assert.equal(find(m2).status, 'final');
+  // 3) 保存以外の操作は取り消しの問い合わせを受け付けない（実行もしない）
+  const res = p.call('addPlayers', { eventId: id, names: ['選手04'] }, { request: { cancel: true } });
+  assert.equal(res.error.code, 'BAD_REQUEST');
+  assert.equal(p.ok('eventDetail', { eventId: id }).players.length, 3);
+});

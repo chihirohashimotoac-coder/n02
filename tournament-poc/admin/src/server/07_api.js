@@ -161,7 +161,7 @@ function handleAdminRequest_(request, startedAt) {
       throw appError_('AUTH_REQUIRED', 'Google でログインするか、管理パスワードを入力してください。');
     }
     var payload = request.payload && typeof request.payload === 'object' && !Array.isArray(request.payload) ? request.payload : {};
-    var data = spec.mutating ? runMutation_(user, action, spec, payload, request.requestId, request.auth, request.respond) : runQuery_(user, spec, payload, shared);
+    var data = spec.mutating ? runMutation_(user, action, spec, payload, request.requestId, request.auth, request.respond, request.cancel === true) : runQuery_(user, spec, payload, shared);
     return { ok: true, data: data, elapsedMs: Date.now() - startedAt };
   } catch (err) {
     return errorResponse_(err, startedAt);
@@ -300,15 +300,16 @@ function deltaBase_(respond, action) {
   return typeof respond.delta === 'string' && /^[0-9a-f]{32}$/.test(respond.delta) ? respond.delta : '';
 }
 
-function runMutation_(user, action, spec, payload, requestId, auth, respond) {
+function runMutation_(user, action, spec, payload, requestId, auth, respond, cancel) {
   if (typeof requestId !== 'string' || !REQUEST_ID_PATTERN_.test(requestId)) {
     throw appError_('BAD_REQUEST', 'requestId がありません。画面を再読み込みしてください。');
   }
+  if (cancel && !DELTA_ACTIONS_[action]) throw appError_('BAD_REQUEST', 'この操作は取り消せません。');
   var cache = CacheService.getScriptCache();
   // 別の利用者の requestId と衝突しないよう、利用者ごとに分ける（Google は sub ごと。メールアドレスは変わりうる）
   var dedupeKey = 'req:' + sha256Hex_((user.principal || user.label) + ':' + requestId);
   var done = cache.get(dedupeKey);
-  if (done) return duplicateResult_(done);
+  if (done) return cancel ? settledResult_(done) : duplicateResult_(done);
 
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(ADMIN_CONFIG.LOCK_WAIT_MS)) {
@@ -317,10 +318,17 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond) {
   try {
     // ロック待ちの間に同じ requestId の処理が終わっていることがあるので、もう一度確認する
     done = cache.get(dedupeKey);
-    if (done) return duplicateResult_(done);
+    if (done) return cancel ? settledResult_(done) : duplicateResult_(done);
     var props = PropertiesService.getScriptProperties();
     var journal = readWriteJournal_();
     var sameJournal = !!(journal && journal.key === dedupeKey);
+    // Codex 監査 B-8: 結果の分からない保存待ちの取り消し。まだ実行していない要求に「取り消し済み」の印を置き、
+    // 後から届いた同じ requestId の要求を実行しない（重複の扱い）。途中まで書いた要求（sameJournal）も二度と実行しない。
+    // shortcut: 印はキャッシュ（REQUEST_DEDUPE_TTL_SEC・消えることもある）。それより後に届いた要求は版（rev）の照合だけが守る
+    if (cancel) {
+      cache.put(dedupeKey, JSON.stringify({ cancelled: true }), ADMIN_CONFIG.REQUEST_DEDUPE_TTL_SEC);
+      return { cancelled: true, partial: sameJournal };
+    }
     var markKind = spec.needsStorage === false ? '' : DURABLE_DEDUPE_ACTIONS_[action] || '';
     var partialWrite = function () {
       return appError_('PARTIAL_WRITE', '前回の保存が途中で止まった可能性があります。画面を再読み込みして内容を確認してから、必要ならもう一度操作してください。');
@@ -424,6 +432,17 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/** 取り消しの問い合わせへの答え: 同じ requestId の要求は実行済み（executed）か、前に取り消した（cancelled）か */
+function settledResult_(stored) {
+  var memo = {};
+  try {
+    memo = JSON.parse(stored) || {};
+  } catch (e) {
+    memo = {};
+  }
+  return memo.cancelled ? { cancelled: true } : { executed: true };
 }
 
 function duplicateResult_(stored) {
