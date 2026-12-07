@@ -1385,7 +1385,7 @@ test('取り消しの答えが届かず「同じ操作としてもう一度送�
   expect((await serverMatch(request, sample, m1.id)).status).not.toBe('final');
 });
 
-test('別のタブが送っている間（送信のロックの中）は取り消しを待ち、その後に端末を読み直して、結果が分からなければサーバーに取り消しを問い合わせる', async ({ context, request }) => {
+test('別のタブがその保存待ちを送っている間（その保存待ちのロックの中）は取り消しを待ち、その後に端末を読み直して、結果が分からなければサーバーに取り消しを問い合わせる', async ({ context, request }) => {
   const sample = await publishedSample(request);
   const m1 = sample.groups[3].matches[1];
   const entry = { ...unsureEntry(sample, m1, 'locked-discard-request-0001'), unsure: false, state: 'retry', message: '混み合っています。' };
@@ -1401,13 +1401,13 @@ test('別のタブが送っている間（送信のロックの中）は取り�
   });
   const tabB = await openGroupD(b, request, sample);
   await a.goto(`${ADMIN_PAGE}#e=${sample.event.id}`);
-  // タブ A が送信のロックを持ち、その中で送り始めた（結果が分からない状態にした）
-  await a.evaluate(() => {
+  // タブ A がこの保存待ちのロック（送るときに取る）を持ち、その中で送り始めた（結果が分からない状態にした）
+  await a.evaluate((id) => {
     window.__held = new Promise((r) => {
       window.__release = r;
     });
-    navigator.locks.request('tpoc-queue', () => window.__held);
-  });
+    navigator.locks.request('tpoc-q:' + id, () => window.__held);
+  }, entry.id);
   await tabB.card(1).getByRole('alert').getByRole('button', { name: 'この入力を取り消す' }).click();
   await delay(500);
   expect(await queueCount(b)).toBe(1); // ロックを待っている

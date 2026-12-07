@@ -1449,15 +1449,21 @@
 
     /** ロックの中: 端末の最新の内容を読み直して 1 件を送る（1 件 = 1 要求。requestId は保存待ちの ID のまま変えない） */
     function processQueue() {
-      var pick = nextQueueEntry(queueAll()).entry;
-      if (!pick) return Promise.resolve();
-      // 前に送ったまま結果が分からない（送っていたタブが閉じた・ページを読み込み直した）: 同じ requestId で確かめる
-      if (pick.state === 'sending' || pick.state === 'unconfirmed' || pick.unsure) return verifyQueue(pick);
-      pick.state = 'sending';
-      pick.message = '';
-      if (!queueSave(pick)) return Promise.resolve(queueStall(pick));
-      paintQueue();
-      return sendQueueEntry(pick, false);
+      var next = nextQueueEntry(queueAll()).entry;
+      if (!next) return Promise.resolve();
+      // その保存待ちのロックの中で読み直して送る（取り消し・送り直しの判断と行き違わない）
+      return entryLock(next.id, function () {
+        var pick = queueRead(QUEUE_PREFIX + next.id);
+        if (!pick || pick.state === 'discarded' || !queueHere(pick)) return null;
+        if (nextQueueEntry([pick]).entry !== pick) return null; // 読み直したら送る時ではなかった（確認待ち・待ち時間中）
+        // 前に送ったまま結果が分からない（送っていたタブが閉じた・ページを読み込み直した）: 同じ requestId で確かめる
+        if (pick.state === 'sending' || pick.state === 'unconfirmed' || pick.unsure) return verifyQueue(pick);
+        pick.state = 'sending';
+        pick.message = '';
+        if (!queueSave(pick)) return queueStall(pick);
+        paintQueue();
+        return sendQueueEntry(pick, false);
+      });
     }
 
     function sendQueueEntry(e, uncertain) {
@@ -1628,7 +1634,7 @@
       var chain = Promise.resolve();
       obsoleteStaffEntries(eventId).forEach(function (e) {
         chain = chain.then(function () {
-          return underQueueLock(function () {
+          return entryLock(e.id, function () {
             if (!queueStillThere(e)) return null;
             return cancelOnServer(e, { session: s.session }).then(
               function (res) {
@@ -1680,15 +1686,15 @@
     }
 
     /**
-     * 取り消し・「同じ操作としてもう一度送る」の判断と端末の書き換えは、送信と同じロック（tpoc-queue）の中で行う
+     * 取り消し・「同じ操作としてもう一度送る」の判断と端末の書き換えは、その保存待ちのロック（tpoc-q:<id>。送るときも取る）の中で行う
      * （別のタブが送り始めるのと、このタブが外すのが行き違わないように。Codex 監査 B-10）。ロックの中では端末を読み直して判断する
      */
-    function underQueueLock(fn) {
-      return queueLock ? queueLock.request('tpoc-queue', fn) : Promise.resolve(fn());
+    function entryLock(id, fn) {
+      return queueLock ? queueLock.request('tpoc-q:' + id, fn) : Promise.resolve(fn());
     }
     /** 保存できていない結果を利用者の操作で外す。keepInput なら、入力した結果を入力欄（下書き）に戻す */
     function queueDiscard(e, keepInput) {
-      return underQueueLock(function () {
+      return entryLock(e.id, function () {
         return queueDiscardNow(e, keepInput, false);
       });
     }
@@ -1804,7 +1810,7 @@
     }
 
     function queueResend(e) {
-      return underQueueLock(function () {
+      return entryLock(e.id, function () {
         queueResendNow(e);
       });
     }
@@ -4795,8 +4801,10 @@
       var staleBack = !!(draft && !specGone && draft.fromQueue && draft.rev !== m.rev && !locked);
       // 保存待ち（別のタブの分を含む）で止めている間は、下書きを消さずに残す（表示には使わない）
       var reviewDraft = null;
-      if (queuedLock) draft = null;
-      else if (draft && (specGone || (!staleBack && (draft.rev !== m.rev || locked)))) {
+      // 応答を待つ保存の結果が分からない試合: 送った入力（下書き）を見せたまま止める（同じ requestId で送り直すのはこの入力）
+      var sentHold = unsureSave[m.id] !== undefined && !m.queued;
+      if (queuedLock && !sentHold) draft = null;
+      else if (!sentHold && draft && (specGone || (!staleBack && (draft.rev !== m.rev || locked)))) {
         // 別の画面で更新された試合の下書きは黙って捨てない（対戦者が変わったかもしれない）。入力欄には出さず、確かめて戻すか捨ててもらう
         if (specGone || draft.rev !== m.rev) reviewDraft = draft;
         else delete state.drafts[m.id]; // 確定済みの試合の訂正を閉じた
