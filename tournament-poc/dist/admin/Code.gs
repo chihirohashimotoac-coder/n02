@@ -11942,6 +11942,7 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond, can
       if (partialBefore) throw partialWrite();
     }
     var markKind = spec.needsStorage === false ? '' : DURABLE_DEDUPE_ACTIONS_[action] || '';
+    var wroteJournal = false;
     // 同じ操作の再送: 前回の書き込みが途中で止まっている可能性があるので、もう一度は実行しない
     // （作成・追加の操作は、作ったレコードが残っていれば保存済みとして返す。下の要求の印の照合）
     if (sameJournal && !markKind) throw partialWrite();
@@ -12020,6 +12021,7 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond, can
         }
       });
       props.setProperty(WRITE_JOURNAL_KEY_, JSON.stringify({ key: dedupeKey, action: action, eventId: result.eventId || '', at: ctx.now, actor: user.label }));
+      wroteJournal = true;
       commitContext_(ctx);
       if (result.eventId) {
         result.publication = publications[result.eventId];
@@ -12038,7 +12040,8 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond, can
     // 大会作成は、通信が切れて再送されても作った大会を開けるよう、大会 ID を保存する（サーバー内のみ・10 分）
     var memo = (action === 'createEvent' || action === 'createSampleEvent' || action === 'duplicateEvent' || action === 'restoreEvent' || action === 'createSeasonLeague' || action === 'confirmNextSeason') && result && result.eventId ? { eventId: result.eventId } : {};
     cache.put(dedupeKey, JSON.stringify(memo), ADMIN_CONFIG.REQUEST_DEDUPE_TTL_SEC);
-    props.deleteProperty(WRITE_JOURNAL_KEY_);
+    // 書き込みの目印は、この操作が置いたときだけ消す（シートを使わない操作で、前の保存の途中で止まった目印を消さない。Codex 監査 B-12）
+    if (wroteJournal) props.deleteProperty(WRITE_JOURNAL_KEY_);
     return result;
   } finally {
     lock.releaseLock();
@@ -12046,47 +12049,39 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond, can
 }
 
 /**
- * 試合結果の保存の要求ごとの記録（スクリプト プロパティ 1 つに JSON で、要求の印 → { c: 取り消した, p: 途中まで書いた, t: 時刻 }）。
+ * 試合結果の保存の要求ごとの記録（スクリプト プロパティ。要求ごとに 1 つ: RO:<要求の印> → { c: 取り消した, p: 途中まで書いた, t: 時刻 }）。
  * キャッシュは消えることがあるので、取り消し・途中まで書いた印はここに残す。実行できた保存は残さない（キャッシュの memo だけ）。
- * shortcut: 新しい順に REQUEST_OUTCOME_MAX_ 件・REQUEST_OUTCOME_TTL_MS_ まで（1 つのプロパティは 9KB まで）。取り消しは
- * まれな操作なので足りる。足りなくなったら、シートに分ける
+ * 件数では消さない（新しい印で古い印を押し出さない）。書くときに REQUEST_OUTCOME_TTL_MS_ を過ぎた印だけを消す。
+ * shortcut: 30 日より後に届いた元の要求は版（rev）の照合だけが守る（送信は数分で打ち切られ、取り消した保存待ちは端末から消えるので届かない）。
+ * プロパティの合計は 500KB まで（1 件 約 60 バイト）。取り消しはまれな操作なので足りる。足りなくなったら、シートに分ける
  */
-var REQUEST_OUTCOME_KEY_ = 'REQUEST_OUTCOMES';
-var REQUEST_OUTCOME_MAX_ = 120;
+var REQUEST_OUTCOME_PREFIX_ = 'RO:';
 var REQUEST_OUTCOME_TTL_MS_ = 30 * 24 * 3600 * 1000;
 
-function readRequestOutcomes_(props) {
+function parseOutcome_(v) {
   try {
-    var all = JSON.parse(props.getProperty(REQUEST_OUTCOME_KEY_) || '{}');
-    return all && typeof all === 'object' && !Array.isArray(all) ? all : {};
+    var o = JSON.parse(v || 'null');
+    return o && typeof o === 'object' ? o : null;
   } catch (e) {
-    return {};
+    return null;
   }
 }
 
 function requestOutcome_(props, dedupeKey) {
-  return readRequestOutcomes_(props)[requestMark_(dedupeKey)] || null;
+  return parseOutcome_(props.getProperty(REQUEST_OUTCOME_PREFIX_ + requestMark_(dedupeKey)));
 }
 
 function saveRequestOutcome_(props, dedupeKey, rec) {
-  var all = readRequestOutcomes_(props);
   var now = Date.now();
-  var mark = requestMark_(dedupeKey);
-  var prev = all[mark] || {};
-  all[mark] = { c: rec.c || prev.c || 0, p: rec.p || prev.p || 0, t: now };
-  var keep = Object.keys(all)
-    .filter(function (k) {
-      return all[k] && now - Number(all[k].t || 0) < REQUEST_OUTCOME_TTL_MS_;
-    })
-    .sort(function (a, b) {
-      return Number(all[b].t || 0) - Number(all[a].t || 0);
-    })
-    .slice(0, REQUEST_OUTCOME_MAX_);
-  var out = {};
-  keep.forEach(function (k) {
-    out[k] = all[k];
+  var key = REQUEST_OUTCOME_PREFIX_ + requestMark_(dedupeKey);
+  var all = props.getProperties();
+  Object.keys(all).forEach(function (k) {
+    if (k.indexOf(REQUEST_OUTCOME_PREFIX_) !== 0 || k === key) return;
+    var o = parseOutcome_(all[k]);
+    if (!o || now - Number(o.t || 0) >= REQUEST_OUTCOME_TTL_MS_) props.deleteProperty(k);
   });
-  props.setProperty(REQUEST_OUTCOME_KEY_, JSON.stringify(out));
+  var prev = parseOutcome_(all[key]) || {};
+  props.setProperty(key, JSON.stringify({ c: rec.c || prev.c || 0, p: rec.p || prev.p || 0, t: now }));
 }
 
 /** 取り消しの問い合わせへの答え: 同じ requestId の要求は実行済み（executed）か、前に取り消した（cancelled）か */

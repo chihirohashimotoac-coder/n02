@@ -289,3 +289,40 @@ test('主催者は、使えなくなったスタッフのログインの保存�
   const res = p.call('saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: 3, p2Legs: 1, staffOf: id }, { auth, requestId: 'staff-z-0000000001' });
   assert.ok(res.ok ? !res.data.cancelled : true);
 });
+
+// Codex 監査 B-12: 取り消しの印は件数で押し出さない。シートを使わない操作は、前の保存の書き込みの目印を消さない
+function robinOne(p, name) {
+  p.ok('initializeStorage');
+  const id = p.ok('createEvent', { name, template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }).eventId;
+  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] });
+  const st = p.ok('eventDetail', { eventId: id }).stages[0];
+  p.ok('autoAssign', { eventId: id, stageId: st.id });
+  p.ok('generateMatches', { eventId: id, stageId: st.id });
+  return { id, matches: p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches };
+}
+
+test('取り消しの印は、後から多くの取り消しがあっても押し出されず、キャッシュが消えた後の元の要求を実行させない', () => {
+  const p = setupPair();
+  const { id, matches } = robinOne(p, '多くの取り消し');
+  const m = matches[0];
+  assert.equal(p.ok('saveMatchResult', { eventId: id }, { requestId: 'cancel-oldest-0000001', request: { cancel: true } }).cancelled, true);
+  for (let i = 0; i < 130; i++) {
+    p.clock.advance(1000);
+    p.ok('saveMatchResult', { eventId: id }, { requestId: 'cancel-many-' + String(i).padStart(8, '0'), request: { cancel: true } });
+  }
+  p.clock.advance(ELEVEN_MINUTES);
+  const late = p.ok('saveMatchResult', { matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 }, { requestId: 'cancel-oldest-0000001' });
+  assert.equal(late.cancelled, true);
+  assert.equal(p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches[0].status, 'scheduled');
+});
+
+test('シートを使わない操作（閲覧ページの URL の設定）は、途中まで書いた保存の目印を消さない（取り消しに partial と答える）', () => {
+  const p = setupPair();
+  const { matches } = robinOne(p, '設定と途中の保存');
+  const m = matches[0];
+  p.store.failSheets = ['History'];
+  assert.equal(p.call('saveMatchResult', { matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 }, { requestId: 'partial-settings-0001' }).ok, false);
+  p.store.failSheets = [];
+  p.ok('setViewerUrl', { url: 'https://chihirohashimotoac-coder.github.io/n02-tournament-viewer/' });
+  assert.deepEqual(p.ok('saveMatchResult', {}, { requestId: 'partial-settings-0001', request: { cancel: true } }), { cancelled: true, partial: true });
+});

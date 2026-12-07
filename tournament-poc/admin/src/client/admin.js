@@ -251,6 +251,7 @@
   var LONG_ACTIONS = { restoreEvent: true, confirmNextSeason: true, importPlayers: true };
   // 1 回目の結果が分からないまま送り直したときに、これらの応答が来たら「1 回目で保存済み」の可能性が高い（確認不能として扱う）
   // BLOCKED: 画面が送る前に止めた（試合結果の保存待ちがある）。前の送信の結果が分からないときは「確認できない」のまま（同じ requestId）
+  var RESULT_SAVES = { saveMatchResult: true, saveMatchResults: true };
   var AFTER_UNKNOWN_SUSPECT = { CONFLICT: true, ALREADY_FINAL: true, LOCKED: true, PARTIAL_WRITE: true, BUSY: true, BLOCKED: true };
 
   function resolveTimeouts(config) {
@@ -328,7 +329,8 @@
                 return attempt(true);
               });
             }
-            if (code === 'NETWORK' || code === 'TIMEOUT' || code === 'PARTIAL_WRITE' || (unsure && (AFTER_UNKNOWN_SUSPECT[code] || code === 'ACTOR_CHANGED'))) {
+            // 試合結果の保存の INTERNAL は、書き込んだ後の失敗（まとめて確定の途中など）のこともある: 結果が分からないものとして扱う（Codex 監査 B-12）
+            if (code === 'NETWORK' || code === 'TIMEOUT' || code === 'PARTIAL_WRITE' || (code === 'INTERNAL' && RESULT_SAVES[request.action]) || (unsure && (AFTER_UNKNOWN_SUSPECT[code] || code === 'ACTOR_CHANGED'))) {
               throw unconfirmed(
                 err,
                 function () {
@@ -557,7 +559,7 @@
     // 書き込み（runMutation）: 自動の送り直し（混雑・通信の失敗）の 1 回ごとにも保存待ちを確かめる
     var api = createApi(function (request, ok, fail) {
       // 最初に送ったときのログイン（重複防止の印は利用者ごと）でだけ送り直す（Codex 監査 B-11）
-      if (request.sentBy !== undefined && request.sentBy !== actorKey()) return ok({ ok: false, error: { code: 'ACTOR_CHANGED', message: '送ったときとログインが変わったため、送っていません。送ったときのログインに戻してください。' } });
+      if (request.sentBy !== undefined && request.sentBy !== principalKey()) return ok({ ok: false, error: { code: 'ACTOR_CHANGED', message: '送ったときとログインが変わったため、送っていません。送ったときのログインに戻してください。' } });
       if (dependentBlocked(request)) return ok({ ok: false, error: { code: 'BLOCKED', message: '試合結果の保存待ちがあるため、送るのを止めました。保存が終わってから、もう一度操作してください。' } });
       return mainRunner(request, ok, fail);
     }, { timeouts: timeouts });
@@ -640,6 +642,12 @@
         if (data && data.publication && data.publication.failed) savedMarks[section.key] = 'unpublished';
       }
       var moved = viewKey() !== sentFrom;
+      if (data && data.cancelled) {
+        // 前に取り消した要求の送り直し（サーバーは実行していない）。保存できたと知らせない（Codex 監査 B-11・B-12）
+        toast('error', (data.partial ? 'この保存は取り消し済みです（途中まで書き込まれた可能性があります）。勝ち上がり・順位などの内容を確かめてください。' : 'この保存は取り消し済みのため、実行されていません。') + (moved ? '（前の画面の操作）' : ''));
+        if (!moved) reloadCurrent();
+        return null;
+      }
       var message = okMessage ? (typeof okMessage === 'function' ? okMessage(data) : okMessage) : '';
       if (data && data.recovered) message = (message || '保存しました。') + '（通信が途切れたため送り直して確かめました）';
       if (moved) {
@@ -659,12 +667,6 @@
         if (data.detail) rememberEventSummary(data.detail);
         goTo('#e=' + encodeURIComponent(data.eventId));
         return data;
-      }
-      if (data && data.cancelled) {
-        // 前に取り消した要求の送り直し（サーバーは実行していない）。保存できたと知らせない（Codex 監査 B-11）
-        toast('error', data.partial ? 'この保存は取り消し済みです（途中まで書き込まれた可能性があります）。勝ち上がり・順位などの内容を確かめてください。' : 'この保存は取り消し済みのため、実行されていません。最新の内容を読み直します。');
-        reloadCurrent();
-        return null;
       }
       if (data && data.duplicate) {
         toast('ok', '前の送信で保存されていました。最新の状態を読み込みます。');
@@ -716,10 +718,10 @@
       box.appendChild(el('p', { text: err.message }));
       // 試合結果の保存: 結果が分かるまで、その試合を入力させない（新しい requestId で同じ結果を送らせない）。
       // 送ったログインは最初に送ったときのもの（案内を出す時点のログインではない。Codex 監査 B-11）
-      var sentBy = req && req.sentBy !== undefined ? req.sentBy : actorKey();
+      var sentBy = req && req.sentBy !== undefined ? req.sentBy : principalKey();
       if (req) {
         var p0 = req.payload || {};
-        unsureSaveEvent[req.requestId] = p0.eventId || state.eventId || '';
+        unsureSaveEvent[req.requestId] = p0.eventId || req.sentEvent || state.eventId || '';
         (p0.results || [p0]).forEach(function (r) {
           if (r && r.matchId) {
             unsureSave[r.matchId] = req.requestId;
@@ -759,7 +761,7 @@
                     return;
                   }
                   if (resendBlocked(action)) return;
-                  if (req && actorKey() !== sentBy) {
+                  if (req && principalKey() !== sentBy) {
                     toast('error', '送ったときのログインで送り直してください。');
                     return;
                   }
@@ -788,7 +790,7 @@
                 text: 'サーバーで確かめて取り消す',
                 onClick: function () {
                   // 送ったときのログインで（重複防止の印は利用者ごと）
-                  if (actorKey() !== sentBy || !currentAuth()) {
+                  if (principalKey() !== sentBy || !currentAuth()) {
                     toast('error', '送ったときのログインで確かめてください。');
                     return;
                   }
@@ -953,7 +955,8 @@
       var request = api.prepare(action, payload);
       return runMutation(action, function () {
         // 最初に送るときのログインを要求に結び付ける（結果が分からないときの送り直し・取り消しはこのログインでだけ行う）
-        request.sentBy = actorKey();
+        request.sentBy = principalKey();
+        request.sentEvent = state.eventId || ''; // 保存した大会（応答までに別の大会へ移っても、止めるのはこの大会）
         return api.send(request, false);
       }, okMessage, sentFrom);
     }
@@ -1680,6 +1683,7 @@
     function resolveObsoleteStaff(eventId) {
       var auth = currentAuth();
       if (!auth) return;
+      var clickedAt = Date.now();
       var asStaff = queueActor().indexOf('staff:') === 0;
       var partial = 0;
       var failed = 0;
@@ -1690,10 +1694,19 @@
             if (!queueStillThere(e)) return null;
             return cancelOnServer(e, auth, asStaff ? '' : eventId).then(
               function (res) {
-                if (res.partial) partial++;
-                if (!queueStillThere(e)) return;
+                var cur = queueRead(QUEUE_PREFIX + e.id);
+                if (!cur || cur.state === 'discarded') return;
+                // 途中まで書き込まれた: 知らせた後にもう一度押されるまで残す（確かめずに外さない。Codex 監査 B-12）
+                if (res.partial && !(cur.partialSeenAt && clickedAt > cur.partialSeenAt)) {
+                  partial++;
+                  if (!cur.partialSeenAt) {
+                    cur.partialSeenAt = Date.now();
+                    if (!queueSave(cur)) queueStall(cur);
+                  }
+                  return;
+                }
                 if (res.executed) queueSavedEpoch++;
-                queueRemove(e);
+                queueRemove(cur);
               },
               function () {
                 failed++;
@@ -1703,9 +1716,9 @@
         });
       });
       return chain.then(function () {
+        if (partial) toast('error', '途中まで書き込まれた可能性のある保存が ' + partial + ' 件あります（もう送られません）。「最新に更新」で勝ち上がり・順位などを確かめてから、もう一度「サーバーで確かめて片付ける」を押してください。');
         if (failed) toast('error', failed + ' 件はサーバーで確かめられなかったため、残しています。通信できるときに、もう一度押してください。');
-        else if (partial) toast('error', '片付けました。途中まで書き込まれた可能性のある保存がありました。「最新に更新」で勝ち上がり・順位などを確かめてください。');
-        else toast('ok', '片付けました。最新の内容を読み直します。');
+        if (!partial && !failed) toast('ok', '片付けました。最新の内容を読み直します。');
         paintQueue();
         wakeWaiters();
         if (state.eventId) loadDetail(state.eventId, true);
@@ -1781,6 +1794,12 @@
       if (!cur || cur.state === 'discarded') {
         paintQueue();
         return render(); // 別のタブで取り消された・保存済み
+      }
+      // ロックを待つ間にログインが変わった: 前の人の保存待ちを外さない・入力を今の人の下書きにしない（Codex 監査 B-12）
+      if (!settled && cur.actor !== queueActor()) {
+        toast('error', '入力した人のログインが変わったため、取り消していません。入力した人でログインしてから操作してください。');
+        paintQueue();
+        return render();
       }
       if (e.manual) cur.manual = true; // 試合が見つからない一覧の表示用の印
       e = cur;
@@ -1985,6 +2004,17 @@
       if (state.route.mode === 'event' && staffLogin(state.route.eventId)) return 'staff:' + state.route.eventId;
       if (state.google) return 'g:' + (String(state.google.email || '').toLowerCase() || 'session-' + String(state.google.session).slice(0, 12));
       return '';
+    }
+
+    /**
+     * 要求を送ったログインの印（結果が分からない保存の送り直し・取り消しをこのログインに限る）。Google はアカウントごとに不変の
+     * owner（メールアドレスは使い回されうる）。owner がまだないときはそのセッションの印。スタッフ・管理者は actorKey（サーバーの印と同じ単位）
+     */
+    function principalKey() {
+      var k = actorKey();
+      if (k.indexOf('g:') !== 0) return k;
+      var q = queueActor();
+      return q || 'g~' + String(state.google.session || '').slice(-16);
     }
 
     function draftKey(eventId, section, entityId) {
@@ -4417,6 +4447,7 @@
           el('section', { className: 'panel', role: 'alert' }, [
             el('h3', { text: (staffNow ? '管理パスワードが変わる前のログインで残した保存待ち（' : 'スタッフのログイン（管理パスワード）で残した保存待ち（') + obsolete.length + ' 件）' }),
             el('p', { className: 'small', text: (staffNow ? '管理パスワードが変更されたため、この端末に残ったこれらの試合結果はもう送れません' : 'この端末で、スタッフのログインで入力した試合結果が送られずに残っています。今の管理パスワードでスタッフがログインし直すと送れます') + '（入力した点数は表示しません）。片付けると、サーバーで保存されたかを確かめ、まだ届いていない結果は送らずに端末から外します。片付けるまで、この大会の進出・削除などの操作は止めています。' }),
+            obsolete.some(function (e) { return !!e.partialSeenAt; }) ? el('p', { className: 'error small', text: 'このうち ' + obsolete.filter(function (e) { return !!e.partialSeenAt; }).length + ' 件は、途中まで書き込まれた可能性があります（もう送られません）。勝ち上がり・順位などを確かめてから、もう一度押してください。' }) : null,
             el('div', { className: 'btn-row' }, [el('button', { className: 'btn btn--small', type: 'button', text: 'サーバーで確かめて片付ける', onClick: function () { resolveObsoleteStaff(d.event.id); } })]),
           ])
         );
@@ -4919,7 +4950,11 @@
           payload.p1Legs = p1.value.trim();
           payload.p2Legs = p2.value.trim();
         }
+        // 送った後（応答を待つ間）に書き換えた入力は、保存できても消さない（別の画面で変わった下書きとして確かめてもらう。Codex 監査 B-12）
+        var sent = { p1: p1.value, p2: p2.value, l1: l1 ? l1.value : '', l2: l2 ? l2.value : '' };
         saveResult(m, payload, status === 'final' ? '結果を確定しました。' : '保存しました。', function () {
+          var dr = state.drafts[m.id];
+          if (dr && (dr.p1 !== sent.p1 || dr.p2 !== sent.p2 || (dr.l1 || '') !== sent.l1 || (dr.l2 || '') !== sent.l2)) return;
           delete state.editing[m.id];
           delete state.drafts[m.id];
         });
