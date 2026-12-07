@@ -724,7 +724,8 @@ test('同じ試合に保存待ちが 2 件（別のタブが同時に入れた�
   const { card } = await openGroupD(page, request, sample);
   await expect(card(2).getByRole('alert')).toContainText('入力を確かめてください。');
   await card(2).getByRole('alert').getByRole('button', { name: 'この入力を取り消す' }).click();
-  expect(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')))).toEqual(['tpoc-q:two-queued-request-0002']);
+  // 取り消しはその保存待ちのロックを取ってから行う（非同期）。もう 1 件を送らせる前に、取り消した方だけが消えている
+  await expect.poll(() => page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')))).toEqual(['tpoc-q:two-queued-request-0002']);
   release();
   await waitSaved(page);
   expect(seen.map((x) => x.requestId)).toEqual(['two-queued-request-0002']);
