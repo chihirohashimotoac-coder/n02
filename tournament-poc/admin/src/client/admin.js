@@ -1182,7 +1182,7 @@
      */
     function saveResult(m, payload, okMessage, cleanup) {
       // 入力したときの試合の形式を添える（形式が変わった後に、古い形式の入力を別の形式として数えさせない）
-      if (m.spec) payload.spec = { format: m.spec.format, bestOf: m.spec.bestOf, setBestOf: m.spec.setBestOf === undefined ? null : m.spec.setBestOf };
+      if (m.spec) payload.spec = sentSpec(m);
       if (heldUnsure(m.id)) {
         toast('error', 'この試合は、保存できたか分からないまま取り消した結果があります。最新の内容を読み込んでから入力してください。');
         if (state.detail) loadDetail(state.detail.event.id, true);
@@ -4306,6 +4306,11 @@
     // サーバーの一括確定の上限（06_actions.js の MAX_BATCH_RESULTS_ と同じ。tests/batch-limit.test.mjs で照合）
     var MAX_BATCH_RESULTS = 64;
 
+    /** 保存に添える、入力したときの試合の形式（サーバーは今の形式と違えば拒む） */
+    function sentSpec(m) {
+      return { format: m.spec.format, bestOf: m.spec.bestOf, setBestOf: m.spec.setBestOf === undefined ? null : m.spec.setBestOf };
+    }
+
     function batchCandidates(st) {
       var out = [];
       withQueue(stageMatches(st), state.detail.event.id).forEach(function (m) {
@@ -4314,13 +4319,13 @@
         var spec = m.spec || { format: 'legs', bestOf: m.bestOf };
         if (spec.format === 'fixed') {
           if (checkFixed('final', dr.p1.trim(), dr.p2.trim(), spec.bestOf)) return;
-          out.push({ m: m, result: { matchId: m.id, rev: m.rev, p1Legs: dr.p1.trim(), p2Legs: dr.p2.trim() } });
+          out.push({ m: m, result: { matchId: m.id, rev: m.rev, p1Legs: dr.p1.trim(), p2Legs: dr.p2.trim(), spec: m.spec ? sentSpec(m) : undefined } });
         } else if (spec.format === 'sets') {
           if (checkResult('final', dr.p1.trim(), dr.p2.trim(), spec.bestOf)) return;
-          out.push({ m: m, result: { matchId: m.id, rev: m.rev, p1Sets: dr.p1.trim(), p2Sets: dr.p2.trim(), p1Legs: dr.l1.trim(), p2Legs: dr.l2.trim() } });
+          out.push({ m: m, result: { matchId: m.id, rev: m.rev, p1Sets: dr.p1.trim(), p2Sets: dr.p2.trim(), p1Legs: dr.l1.trim(), p2Legs: dr.l2.trim(), spec: m.spec ? sentSpec(m) : undefined } });
         } else {
           if (checkResult('final', dr.p1.trim(), dr.p2.trim(), spec.bestOf)) return;
-          out.push({ m: m, result: { matchId: m.id, rev: m.rev, p1Legs: dr.p1.trim(), p2Legs: dr.p2.trim() } });
+          out.push({ m: m, result: { matchId: m.id, rev: m.rev, p1Legs: dr.p1.trim(), p2Legs: dr.p2.trim(), spec: m.spec ? sentSpec(m) : undefined } });
         }
       });
       return out;

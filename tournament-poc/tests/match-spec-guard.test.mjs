@@ -86,3 +86,21 @@ test('形式の変更が書き込みの途中で止まっても、新しい形�
     if (batch.ok) assert.equal(changed, false, `${sheet}: 新しい形式で古い入力を保存した`);
   }
 });
+
+test('まとめて確定にも入力したときの形式を添えられる: 形式の変更の途中に読んだ（古い形式と新しい版の）内容で入れた結果は、1 件でも形式が違えば全件を保存しない', () => {
+  const { p, id, st } = setup();
+  const sets = { format: 'sets', bestOf: 5, setBestOf: 3 };
+  p.ok('updateStage', { stageId: st.id, rev: st.rev, rule: { format: 'legs', bestOf: 13 } });
+  // 画面は古い形式（セット制）と新しい版を読んだ（形式の変更の書き込みの途中）。セット制の 3-2・Leg 6-7 を入れた
+  const now = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches;
+  const res = p.call('saveMatchResults', { eventId: id, results: now.slice(0, 2).map((x) => ({ matchId: x.id, rev: x.rev, p1Sets: 3, p2Sets: 2, p1Legs: 6, p2Legs: 7, spec: sets })) });
+  assert.equal(res.ok, false);
+  assert.equal(res.error.code, 'CONFLICT');
+  // 1 件だけ形式が違っても全件を保存しない（既存のまとめて確定の規則のまま）
+  const mixed = p.call('saveMatchResults', { eventId: id, results: [{ matchId: now[0].id, rev: now[0].rev, p1Legs: 7, p2Legs: 2, spec: now[0].spec }, { matchId: now[1].id, rev: now[1].rev, p1Sets: 3, p2Sets: 2, p1Legs: 6, p2Legs: 7, spec: sets }] });
+  assert.equal(mixed.ok, false);
+  const after = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches;
+  assert.ok(after.every((x) => x.status === 'scheduled'), '何も保存しない');
+  // 今の形式を添えれば保存できる
+  p.ok('saveMatchResults', { eventId: id, results: after.slice(0, 2).map((x) => ({ matchId: x.id, rev: x.rev, p1Legs: 7, p2Legs: 2, spec: x.spec })) });
+});

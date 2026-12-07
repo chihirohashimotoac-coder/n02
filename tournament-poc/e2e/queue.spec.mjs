@@ -1178,6 +1178,25 @@ test('同じオリジンの別の配置（シートの複製など）の保存�
   expect(await page.evaluate((k) => localStorage.getItem(k) !== null, 'tpoc-q:' + foreign.id)).toBe(true);
 });
 
+test('まとめて確定は、各試合に入力したときの形式を添えて送る（形式の変わった試合の結果を別の形式で数えさせない）', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ pass }) => pass());
+  const { card } = await openGroupD(page, request, sample);
+  for (const i of [0, 1]) {
+    await card(i).locator('input').nth(0).fill('3');
+    await card(i).locator('input').nth(1).fill('0');
+  }
+  await page.locator('.batch-bar').getByRole('button').click();
+  // まとめて確定の応答が届くまで待つ（応答の前に試験を終えない）
+  await expect(page.locator('#toast')).toContainText('2 試合の結果を確定しました。');
+  const batch = seen.find((x) => x.action === 'saveMatchResults');
+  expect(batch.payload.results.map((r) => r.spec)).toEqual([0, 1].map((i) => {
+    const s = sample.groups[3].matches[i].spec;
+    return { format: s.format, bestOf: s.bestOf, setBestOf: s.setBestOf === undefined ? null : s.setBestOf };
+  }));
+});
+
 test('まとめて確定の結果が分からない: 保存できていない試合結果があって送れなかったときは、「同じ操作としてもう一度送る」の案内（requestId）を残す', async ({ page, request }) => {
   const sample = await publishedSample(request);
   const m2 = sample.groups[3].matches[2];

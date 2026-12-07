@@ -2950,7 +2950,8 @@ function actionSaveMatchResults_(ctx, payload) {
     if (match.event_id !== eventId) throw appError_('NOT_FOUND', '試合 が見つかりません。画面を再読み込みしてください。');
     if (match.status === MATCH_STATUS.FINAL) throw appError_('ALREADY_FINAL', '確定済みの試合が含まれています。画面を再読み込みしてください。');
     try {
-      return prepareMatchResult_(ctx, { matchId: matchId, rev: r.rev, status: MATCH_STATUS.FINAL, p1Legs: r.p1Legs, p2Legs: r.p2Legs, p1Sets: r.p1Sets, p2Sets: r.p2Sets }, shared);
+      // Codex 監査 B-9: 入力したときの形式（spec）を添えた結果は、形式が違えば（1 件でも）全件を保存しない
+      return prepareMatchResult_(ctx, { matchId: matchId, rev: r.rev, status: MATCH_STATUS.FINAL, p1Legs: r.p1Legs, p2Legs: r.p2Legs, p1Sets: r.p1Sets, p2Sets: r.p2Sets, spec: r.spec }, shared);
     } catch (e) {
       if (!e.appCode) throw e;
       var p1 = ctx.table('Players').byKey[match.player1_id];
