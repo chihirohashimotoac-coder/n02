@@ -3197,6 +3197,7 @@ test('セット制: Leg 数（合計）を片方だけ入れた結果は保存�
   await inputs.nth(0).fill('3');
   await inputs.nth(1).fill('0');
   await inputs.nth(2).fill('6');
+  await inputs.nth(3).fill('');
   await card(m0).getByRole('button', { name: '確定', exact: true }).click();
   await expect(card(m0).locator('.match-editor__msg')).toHaveText('取得 Leg 数は両方入力するか、両方空欄にしてください');
   expect(await queueCount(page)).toBe(0);
