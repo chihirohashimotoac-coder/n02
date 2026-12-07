@@ -901,8 +901,13 @@
         setBusy(true);
         var indicator = doc.getElementById('busy-indicator');
         if (indicator) indicator.textContent = '試合結果の保存を待っています…';
-        return queueIdle(qEvent).then(function () {
+        return queueIdle(qEvent).then(function (why) {
           setBusy(false);
+          if (why === 'problem') {
+            toast('error', '保存できていない試合結果があるため、操作を送っていません。「試合結果」タブで確認してから、もう一度操作してください。');
+            if (section) sectionFailed(section, { message: '保存できていない試合結果を確認してから保存してください。' });
+            return null;
+          }
           // 待っている間に別の画面・大会へ移った: 送らない（その大会の保存できていない結果を確かめずに送らない）
           if (state.eventId !== qEvent || viewKey() !== sentFrom) {
             toast('error', '試合結果の保存を待っている間に画面を移ったため、操作を送っていません。もう一度操作してください。');
@@ -1177,6 +1182,7 @@
     /** この大会の保存待ちがなくなる（または確認待ちだけになる）まで待つ */
     function queueIdle(eventId) {
       if (!queueActive(eventId)) return Promise.resolve();
+      if (queueProblems(eventId)) return Promise.resolve('problem');
       return new Promise(function (resolve) {
         queueWaiters.push({ eventId: eventId, resolve: resolve });
         pumpQueue();
@@ -1186,8 +1192,9 @@
     function wakeWaiters() {
       queueWaiters = queueWaiters.filter(function (w) {
         // 別の大会へ移った: その大会の保存待ちは送らないので待たない（待っていた操作は送らずに知らせる）
-        if (w.eventId === state.eventId && queueActive(w.eventId)) return true;
-        w.resolve();
+        if (w.eventId === state.eventId && queueActive(w.eventId) && !queueProblems(w.eventId)) return true;
+        // 待つ間に利用者の判断を待つ保存待ちができた: 待っていた操作は送らない（後で直されても、確かめ直してもらう。Codex 監査 B-17）
+        w.resolve(w.eventId === state.eventId && queueProblems(w.eventId) ? 'problem' : '');
         return false;
       });
     }
@@ -1348,7 +1355,7 @@
       var e = {
         v: 1,
         id: id,
-        seq: Date.now() * 1000 + (++queueSeq % 1000),
+        seq: nextQueueSeq(),
         ep: QUEUE_EP,
         actor: actor,
         eventId: eventId,
@@ -1368,6 +1375,14 @@
       return Promise.resolve(true);
     }
     var queueSeq = 0;
+    /** 送る順の番号: 端末に残っている保存待ちより必ず後（端末の時計が戻っても、前に入れた訂正より先に送らない。Codex 監査 B-17） */
+    function nextQueueSeq() {
+      var seq = Date.now() * 1000 + (++queueSeq % 1000);
+      queueAll().forEach(function (x) {
+        if (x.seq >= seq) seq = x.seq + 1;
+      });
+      return seq;
+    }
     // 結果が分からないまま取り消した試合 { 試合 ID: 取り消した後の queueSavedEpoch }。取り消した後に始めた読み込みで
     // サーバーの内容を読み直すまで入力させない（setDetail で外す）
     var unsureHold = {};
@@ -1730,13 +1745,13 @@
               function (res) {
                 var cur = queueRead(QUEUE_PREFIX + e.id);
                 if (!cur || cur.state === 'discarded') return;
+                queueSavedEpoch++; // どの答えでも、問い合わせより前の読み込みを使い回さない（Codex 監査 B-16・B-17）
                 // 途中まで書き込まれた: 知らせた後にもう一度押されるまで残す（確かめずに外さない。Codex 監査 B-12）
                 if (res.partial && !(cur.partialSeenAt && clickedAt > cur.partialSeenAt)) {
                   partial++;
                   markPartial(cur);
                   return;
                 }
-                queueSavedEpoch++; // 取り消し済みの答えでも、問い合わせより前の読み込みを使い回さない（Codex 監査 B-16）
                 queueRemove(cur);
               },
               function () {
@@ -3191,6 +3206,10 @@
       var card = n.closest ? n.closest('.match-editor') : null;
       return card ? card.getAttribute('data-rev') || '' : '';
     }
+    function controlSides(n) {
+      var card = n.closest ? n.closest('.match-editor') : null;
+      return card ? card.getAttribute('data-sides') || '' : '';
+    }
 
     /** 利用者の操作でない描き直し（保存待ちの応答・別のタブの変更）: 入力中の欄を全部残す */
     function renderBackground() {
@@ -3223,7 +3242,7 @@
         if (keepAll && n === focused) active = key;
         var v = controlValue(n);
         if (typeof n.tpocBase === 'string' && v !== null && v !== n.tpocBase) {
-          kept[key] = { value: v, base: n.tpocBase, rev: controlRev(n) };
+          kept[key] = { value: v, base: n.tpocBase, rev: controlRev(n), sides: controlSides(n) };
           // 描き直しで戻せなかったとき（欄がなくなった・その欄のサーバーの値が変わった）に見せる名前と値。
           // 試合の欄はその試合のカード、ほかの欄（選手の編集など）は大会の画面の上（'@'）に出す（Codex 監査 B-8）。
           // 点数の欄（me-）は下書きに残るので除く。パスワードの欄は画面に出さない
@@ -3253,6 +3272,11 @@
         var k = key ? kept[key] : null;
         // 保存待ちで止めた試合の点数の欄には戻さない（送る点数と違う値を見せない。入力しかけた値は下書きに残っている）
         if (k && n.disabled && n.id && n.id.indexOf('me-') === 0) k = null;
+        // 対戦者が変わった試合の特殊な結果の欄（勝者は枠で選ぶ）には戻さない。戻せなかった入力として知らせる（Codex 監査 B-17）
+        if (k && /^sp-/.test(n.id || '') && k.sides !== controlSides(n)) {
+          n.tpocBase = v;
+          return;
+        }
         // 予定・延期・特殊な結果の欄: 別の画面で試合が変わっても（その欄のサーバーの値が同じなら）入力しかけた値を残し、確かめてもらう
         var review = !!(k && v === k.base && k.rev && controlRev(n) !== k.rev && /^(sch|sp)-/.test(n.id || ''));
         if (review) {
@@ -5067,7 +5091,7 @@
         meta.lastChild.textContent = (m.status === 'final' ? '確定' : MATCH_STATUS_LABEL[m.status] || m.status) + '（' + q.label + '）';
         meta.lastChild.className = 'status status--queued' + (q.problem ? ' status--queue-problem' : '');
       }
-      return el('article', { className: 'match-editor match-editor--' + m.status + (q ? ' match-editor--queued' : ''), 'data-match-id': m.id, 'data-rev': String(m.rev), 'data-queue-state': m.queued ? m.queued.state : null }, [
+      return el('article', { className: 'match-editor match-editor--' + m.status + (q ? ' match-editor--queued' : ''), 'data-match-id': m.id, 'data-rev': String(m.rev), 'data-sides': (m.p1 ? m.p1.id : '') + ',' + (m.p2 ? m.p2.id : ''), 'data-queue-state': m.queued ? m.queued.state : null }, [
         meta,
         q ? q.body : null,
         lostInputNote(m),

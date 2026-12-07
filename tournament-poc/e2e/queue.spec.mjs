@@ -2763,3 +2763,112 @@ test('スタッフの保存待ちの片付けで「取り消し済み」と返�
   await delay(6000);
   await expect(card(1).locator('.status')).toHaveText('確定済み');
 });
+
+// ---- Codex 監査 B-17 ----
+
+/** この後の大会の読み込みでは、指定した試合の 1 番目の選手が入れ替わっている（前の試合の訂正などを模す） */
+async function replaceP1OnRead(page, request, matchId) {
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.action !== 'eventDetail') return route.fallback();
+    const r = await request.post('/admin-post', { headers: { 'content-type': 'text/plain;charset=utf-8' }, data: route.request().postData() || '' });
+    const res = await r.json();
+    for (const st of res.data.stages || []) for (const g of st.groups || []) for (const m of g.matches || []) if (m.id === matchId) m.p1 = { ...m.p1, id: 'PLY-REPLACED-0001', name: '入れ替わった選手' };
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(res), headers: { 'access-control-allow-origin': '*' } });
+  });
+}
+
+test('特殊な結果の欄に入力しかけた後に対戦者が変わった: 描き直しで勝者（枠）・理由を欄に戻さない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  await card(1).getByRole('button', { name: '不戦勝・棄権・失格' }).click();
+  await card(1).locator('#sp-' + m1.id + '-winner').selectOption('2');
+  await card(1).getByPlaceholder('理由（必須。運営画面だけに表示）').fill('相手が不在');
+  await replaceP1OnRead(page, request, m1.id);
+  await page.getByRole('button', { name: '最新に更新' }).click();
+  await expect(card(1)).toContainText('入れ替わった選手');
+  await expect(card(1).getByPlaceholder('理由（必須。運営画面だけに表示）')).toHaveValue('');
+  await expect(card(1).locator('#sp-' + m1.id + '-winner')).toHaveValue('1');
+});
+
+test('端末の時計が戻っても、後から入れた保存待ちは前の保存待ちより後の順番にする', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m0 = sample.groups[3].matches[0];
+  const future = (Date.now() + 3600e3) * 1000;
+  const old = { ...unsureEntry(sample, m0, 'clock-ahead-request-0001'), seq: future, unsure: false, state: 'failed', manual: true, tries: 1, message: '入力を確かめてください。' };
+  await seedEntry(page, old);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  await card(2).locator('input').nth(0).fill('3');
+  await card(2).locator('input').nth(1).fill('0');
+  await card(2).getByRole('button', { name: '確定', exact: true }).click();
+  const stored = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')).map((k) => JSON.parse(localStorage.getItem(k))));
+  const added = stored.find((e) => e.id !== old.id);
+  expect(added).toBeTruthy();
+  expect(added.seq).toBeGreaterThan(future);
+});
+
+test('保存待ちを待っていた操作は、待つ間に保存できなかった結果（判断待ち）ができたら、それを直した後も送らない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  await interceptSaves(page, request, async ({ reply, pass, n }) => {
+    if (n === 1) {
+      await delay(2000);
+      return reply(JSON.stringify({ ok: false, error: { code: 'CONFLICT', message: 'ほかの人が先に更新しました。' } }));
+    }
+    return pass();
+  });
+  const orders = [];
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.action === 'setManualOrder') orders.push(body);
+    return route.fallback();
+  });
+  const { card } = await openGroupD(page, request, sample);
+  for (const i of [0, 1]) {
+    await card(i).locator('input').nth(0).fill('3');
+    await card(i).locator('input').nth(1).fill('0');
+    await card(i).getByRole('button', { name: '確定', exact: true }).click();
+  }
+  await openTab(page, '組み合わせ');
+  await page.locator('.manual-order').getByRole('button', { name: '手動の順位を解除' }).click();
+  await expect(page.locator('#toast')).toContainText('保存できていない試合結果があるため、操作を送っていません', { timeout: 15000 });
+  // 保存できなかった結果を入力し直すと、後ろの保存待ちが送られて片付く
+  await openTab(page, '試合結果');
+  await card(0).getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await waitSaved(page);
+  await delay(1500);
+  expect(orders).toEqual([]);
+});
+
+test('スタッフの保存待ちの片付けで最初に「途中まで書き込まれた」と返った: 片付けより前に始めた読み込みを使わずに読み直す', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const entry = { ...unsureEntry(sample, m1, 'staff-partial-stale-0001'), actor: 'staff:' + sample.event.id + '#' + 'a'.repeat(32), unsure: false, state: 'queued', manual: false, tries: 0 };
+  await seedEntry(page, entry);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  let reads = 0;
+  let hold = false;
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.cancel) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, data: { cancelled: true, partial: true } }), headers: { 'access-control-allow-origin': '*' } });
+    if (body.action !== 'eventDetail' || !hold) return route.fallback();
+    const r = await request.post('/admin-post', { headers: { 'content-type': 'text/plain;charset=utf-8' }, data: route.request().postData() || '' });
+    const text = await r.text();
+    if (reads++ === 0) await delay(5000);
+    return route.fulfill({ status: 200, contentType: 'application/json', body: text, headers: { 'access-control-allow-origin': '*' } });
+  });
+  hold = true;
+  await page.getByRole('button', { name: '最新に更新' }).click();
+  await delay(300);
+  expect((await adminCall(request, 'saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: '3', p2Legs: '1', spec: m1.spec }, sample.auth)).ok).toBe(true);
+  const panel = page.getByRole('alert').filter({ hasText: 'スタッフのログイン（管理パスワード）で残した保存待ち（1 件）' });
+  await panel.getByRole('button', { name: 'サーバーで確かめて片付ける' }).click();
+  await expect(page.locator('#toast')).toContainText('途中まで書き込まれた可能性のある保存が 1 件');
+  await delay(6000);
+  await expect(card(1).locator('.status')).toContainText('確定');
+  await expect(card(1).locator('.status')).not.toContainText('未開始');
+});
