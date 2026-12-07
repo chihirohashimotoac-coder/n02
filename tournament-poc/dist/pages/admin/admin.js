@@ -329,7 +329,7 @@
                 return attempt(true);
               });
             }
-            if (code === 'NETWORK' || code === 'TIMEOUT' || code === 'PARTIAL_WRITE' || (unsure && AFTER_UNKNOWN_SUSPECT[code])) {
+            if (code === 'NETWORK' || code === 'TIMEOUT' || code === 'PARTIAL_WRITE' || (unsure && (AFTER_UNKNOWN_SUSPECT[code] || code === 'ACTOR_CHANGED'))) {
               throw unconfirmed(
                 err,
                 function () {
@@ -557,6 +557,8 @@
     var mainRunner = createFetchRunner(win, config.endpoint, currentAuth);
     // 書き込み（runMutation）: 自動の送り直し（混雑・通信の失敗）の 1 回ごとにも保存待ちを確かめる
     var api = createApi(function (request, ok, fail) {
+      // 最初に送ったときのログイン（重複防止の印は利用者ごと）でだけ送り直す（Codex 監査 B-11）
+      if (request.sentBy !== undefined && request.sentBy !== actorKey()) return ok({ ok: false, error: { code: 'ACTOR_CHANGED', message: '送ったときとログインが変わったため、送っていません。送ったときのログインに戻してください。' } });
       if (dependentBlocked(request)) return ok({ ok: false, error: { code: 'BLOCKED', message: '試合結果の保存待ちがあるため、送るのを止めました。保存が終わってから、もう一度操作してください。' } });
       return mainRunner(request, ok, fail);
     }, { timeouts: timeouts });
@@ -659,6 +661,12 @@
         goTo('#e=' + encodeURIComponent(data.eventId));
         return data;
       }
+      if (data && data.cancelled) {
+        // 前に取り消した要求の送り直し（サーバーは実行していない）。保存できたと知らせない（Codex 監査 B-11）
+        toast('error', data.partial ? 'この保存は取り消し済みです（途中まで書き込まれた可能性があります）。勝ち上がり・順位などの内容を確かめてください。' : 'この保存は取り消し済みのため、実行されていません。最新の内容を読み直します。');
+        reloadCurrent();
+        return null;
+      }
       if (data && data.duplicate) {
         toast('ok', '前の送信で保存されていました。最新の状態を読み込みます。');
         // 後ろの読み込みとして読む（訂正中のほかの試合の欄・入力中の下書きを消さない。保存できた応答と同じ扱い）
@@ -707,12 +715,17 @@
         if (box.parentNode) box.parentNode.removeChild(box);
       };
       box.appendChild(el('p', { text: err.message }));
-      // 試合結果の保存: 結果が分かるまで、その試合を入力させない（新しい requestId で同じ結果を送らせない）
-      var sentBy = actorKey();
+      // 試合結果の保存: 結果が分かるまで、その試合を入力させない（新しい requestId で同じ結果を送らせない）。
+      // 送ったログインは最初に送ったときのもの（案内を出す時点のログインではない。Codex 監査 B-11）
+      var sentBy = req && req.sentBy !== undefined ? req.sentBy : actorKey();
       if (req) {
         var p0 = req.payload || {};
+        unsureSaveEvent[req.requestId] = p0.eventId || state.eventId || '';
         (p0.results || [p0]).forEach(function (r) {
-          if (r && r.matchId) unsureSave[r.matchId] = req.requestId;
+          if (r && r.matchId) {
+            unsureSave[r.matchId] = req.requestId;
+            unsureSent[r.matchId] = r; // 止めている間に見せるのは送った内容（その後の入力ではない）
+          }
         });
       }
       var settle = function (res) {
@@ -720,7 +733,7 @@
         close();
         if (res.executed) toast('ok', 'この保存はサーバーで実行されていました。最新の内容を読み直します。');
         else if (res.partial) toast('error', '取り消しました。保存が途中まで書き込まれた可能性があります。勝ち上がり・順位などの内容を確かめてください。');
-        else toast('ok', '取り消しました（サーバーでは実行されていません）。最新の内容を読み直します。');
+        else toast('ok', '取り消しました（この保存はこの後も実行されません）。最新の内容を読み直します。');
         reloadCurrent();
       };
       box.appendChild(
@@ -730,7 +743,8 @@
             type: 'button',
             text: '最新の状態を読み込む',
             onClick: function () {
-              close();
+              // 試合結果の保存の案内は、結果が分かるまで残す（試合を止めたまま確かめる手段をなくさない）
+              if (!req) close();
               reloadCurrent();
             },
           }),
@@ -746,12 +760,24 @@
                     return;
                   }
                   if (resendBlocked(action)) return;
-                  // 案内を消すのは実際に送るときだけ（保存待ち・保存できていない結果で送らなかったら、requestId ごと残す）
+                  if (req && actorKey() !== sentBy) {
+                    toast('error', '送ったときのログインで送り直してください。');
+                    return;
+                  }
+                  // 試合結果の保存の案内は、結果が分かる（保存できた・取り消し済みと分かった）まで残す。ほかの操作の案内は送るときに消す
+                  var known = false;
                   runMutation(action, function () {
-                    close();
-                    return err.resend();
+                    if (!req) close();
+                    return err.resend().then(function (d) {
+                      if (d && d.cancelled) known = true;
+                      return d;
+                    });
                   }, okMessage, sentFrom).then(function (data) {
-                    if (data && req) releaseUnsureSave(req.requestId);
+                    if (req && (data || known)) {
+                      releaseUnsureSave(req.requestId);
+                      close();
+                      render();
+                    }
                   });
                 },
               })
@@ -771,7 +797,8 @@
                   createFetchRunner(win, config.endpoint, function () {
                     return auth;
                   })(
-                    { action: action, payload: req.payload, requestId: req.requestId, cancel: true, timeoutMs: timeouts.mutate },
+                    // 取り消しの問い合わせには点数を送らない（requestId だけで答えられる）
+                    { action: action, payload: { eventId: (req.payload && req.payload.eventId) || '' }, requestId: req.requestId, cancel: true, timeoutMs: timeouts.mutate },
                     function (res) {
                       if (res && res.ok && res.data && (res.data.cancelled || res.data.executed)) settle(res.data);
                       else toast('error', 'サーバーで確かめられませんでした（' + ((res && res.error && res.error.message) || '不明な応答') + '）。もう一度押してください。');
@@ -822,7 +849,7 @@
       if (!mutationGuard || !request.requestId) return false;
       var ev = (request.payload && request.payload.eventId) || mutationGuard.event;
       if (!ev) return false;
-      if (queueFor(ev).length || queueHidden(ev)) return true;
+      if (queueFor(ev).length || queueHidden(ev) || unsureSaveFor(ev, request.requestId)) return true;
       if (request.action !== 'reconcileNextSeason') return false;
       if (!state.detail || state.detail.event.id !== ev) return true;
       var prev = state.detail.season ? state.detail.season.prevEventId : '';
@@ -924,8 +951,11 @@
      */
     function mutate(action, payload, okMessage) {
       var sentFrom = viewKey();
+      var request = api.prepare(action, payload);
       return runMutation(action, function () {
-        return api.mutate(action, payload);
+        // 最初に送るときのログインを要求に結び付ける（結果が分からないときの送り直し・取り消しはこのログインでだけ行う）
+        request.sentBy = actorKey();
+        return api.send(request, false);
       }, okMessage, sentFrom);
     }
 
@@ -1215,10 +1245,15 @@
      * sub の分からないログインでこの大会の Google の保存待ちが端末にあるときも true（だれの分か分からないので止める）
      */
     function queuePending(eventId) {
+      // 応答を待つ保存（従来の保存・まとめて確定）の結果が分からない: 確かめるまで、その結果を前提にする操作をさせない（Codex 監査 B-11）
+      if (unsureSaveFor(eventId)) {
+        toast('error', '保存できたか分からない試合結果があります。画面の上の案内の「同じ操作としてもう一度送る」か「サーバーで確かめて取り消す」で確かめてから、もう一度押してください。');
+        return true;
+      }
       var hidden = queueHidden(eventId);
       if (!queueFor(eventId).length && !hidden) return false;
       var other = eventId !== state.eventId; // 保存待ちは開いている大会の分だけ送る（前期の分は前期を開くと送る）
-      if (hidden && !other && obsoleteStaffEntries(eventId).length) toast('error', '管理パスワードが変わる前のログインで残した保存待ちがあります。「試合結果」タブの「サーバーで確かめて片付ける」で片付けてから、もう一度押してください。');
+      if (hidden && !other && obsoleteStaffEntries(eventId).length) toast('error', 'この端末に、スタッフのログイン（管理パスワード）で残した保存待ちがあります。「試合結果」タブの「サーバーで確かめて片付ける」で片付けてから、もう一度押してください。');
       else toast('error', hidden ? 'この端末に、別のログイン（または前のログイン）で入力した' + (other ? '前期の大会' : 'この大会') + 'の保存待ちの試合結果があります。入力した人でログインして保存を終えるか取り消してから操作してください（Google のログインが古いときは、ログインし直してください）。' : other ? '前期の大会に保存待ち・保存できていない試合結果があります。前期の大会を開いて保存を終えてから、もう一度押してください。' : '保存待ち・保存できていない試合結果があります。保存が終わってから（保存できていない結果は「試合結果」タブで確かめてから）、もう一度押してください。');
       pumpQueue();
       return true;
@@ -1313,12 +1348,25 @@
     // 読み直しでは外さない。同じ requestId で送り直して保存できるか、サーバーに取り消しを確かめるまで入力させない
     // shortcut: このタブの中だけ（ページを読み込み直すと requestId ごと失われる。main の応答を待つ操作と同じ）
     var unsureSave = {};
+    var unsureSent = {}; // { 試合 ID: 送った結果 }（止めている間の表示用）
+    var unsureSaveEvent = {}; // { requestId: 大会 ID }
     function heldUnsure(matchId) {
       return unsureHold[matchId] !== undefined || unsureSave[matchId] !== undefined;
     }
     function releaseUnsureSave(requestId) {
       Object.keys(unsureSave).forEach(function (id) {
-        if (unsureSave[id] === requestId) delete unsureSave[id];
+        if (unsureSave[id] === requestId) {
+          delete unsureSave[id];
+          delete unsureSent[id];
+        }
+      });
+      delete unsureSaveEvent[requestId];
+    }
+    /** この大会に結果の分からない応答を待つ保存がある（except: その要求自身の送り直しは止めない。止めている保存どうしも） */
+    function unsureSaveFor(eventId, except) {
+      if (except && unsureSaveEvent[except] !== undefined) return false;
+      return Object.keys(unsureSaveEvent).some(function (rid) {
+        return unsureSaveEvent[rid] === eventId;
       });
     }
     function holdUnsure(matchId) {
@@ -1621,14 +1669,19 @@
      */
     function obsoleteStaffEntries(eventId) {
       var me = queueActor();
-      if (!queueStore || me.indexOf('staff:' + eventId + '#') !== 0) return [];
+      if (!queueStore || !me) return [];
+      // スタッフのログインでは前のパスワードの分。主催者・共同主催者・管理者のログインでは、この端末のスタッフの分すべて
+      // （スタッフのログインがこの端末にない: 管理パスワードを外した・ログアウトした。Codex 監査 B-11）
+      var asStaff = me.indexOf('staff:' + eventId + '#') === 0;
+      if (!asStaff && me.indexOf('staff:') === 0) return [];
       return queueAll().filter(function (e) {
         return e.eventId === eventId && e.actor !== me && String(e.actor).split('#')[0] === 'staff:' + eventId;
       });
     }
     function resolveObsoleteStaff(eventId) {
-      var s = staffLogin(eventId);
-      if (!s) return;
+      var auth = currentAuth();
+      if (!auth) return;
+      var asStaff = queueActor().indexOf('staff:') === 0;
       var partial = 0;
       var failed = 0;
       var chain = Promise.resolve();
@@ -1636,7 +1689,7 @@
         chain = chain.then(function () {
           return entryLock(e.id, function () {
             if (!queueStillThere(e)) return null;
-            return cancelOnServer(e, { session: s.session }).then(
+            return cancelOnServer(e, auth, asStaff ? '' : eventId).then(
               function (res) {
                 if (res.partial) partial++;
                 if (!queueStillThere(e)) return;
@@ -1666,14 +1719,16 @@
      * 届いていなければ後から届いても実行されず（cancelled）、実行済みなら executed。答えが得られなければ外さない
      */
     var queueCancelling = {};
-    function cancelOnServer(e, withAuth) {
+    function cancelOnServer(e, withAuth, staffOf) {
       return new Promise(function (resolve, reject) {
         var auth = withAuth || authFor(e);
         if (!auth) return reject({ message: '入力した人でログインしてから取り消してください。' });
+        // 点数は送らない（requestId だけで答えられる）。staffOf: 主催者などが、スタッフの保存待ちを大会ごとの印で問い合わせる
+        var payload = staffOf ? { eventId: e.eventId, staffOf: staffOf } : { eventId: e.eventId };
         createFetchRunner(win, config.endpoint, function () {
           return auth;
         })(
-          { action: 'saveMatchResult', payload: e.payload, requestId: e.id, cancel: true, timeoutMs: timeouts.mutate },
+          { action: 'saveMatchResult', payload: payload, requestId: e.id, cancel: true, timeoutMs: timeouts.mutate },
           function (res) {
             if (res && res.ok && res.data && (res.data.cancelled || res.data.executed)) resolve(res.data);
             else reject((res && res.error) || {});
@@ -1694,20 +1749,23 @@
     }
     /** 保存できていない結果を利用者の操作で外す。keepInput なら、入力した結果を入力欄（下書き）に戻す */
     function queueDiscard(e, keepInput) {
+      var clickedAt = Date.now(); // ロックを待つ前の押した時刻（途中まで書いた知らせより前に押したかを見る）
       return entryLock(e.id, function () {
-        return queueDiscardNow(e, keepInput, false);
+        return queueDiscardNow(e, keepInput, false, clickedAt);
       });
     }
 
     /** サーバーで取り消し済みだった（取り消しの問い合わせの答え・送り直しへの答え）。途中まで書いていたら、確かめてもらってから外す */
-    function queueCancelledOnServer(e, partial) {
+    function queueCancelledOnServer(e, partial, clickedAt) {
       var cur = queueRead(QUEUE_PREFIX + e.id);
       if (!cur || cur.state === 'discarded') {
         paintQueue();
         return render();
       }
-      if (partial && !cur.partialSeen) {
-        cur.partialSeen = true;
+      // 知らせを出した後に押された取り消しだけで外す（知らせより前に続けて押した分では外さない。Codex 監査 B-11）
+      if (partial && !(cur.partialSeenAt && clickedAt > cur.partialSeenAt)) {
+        if (cur.partialSeenAt) return queueRepaint(cur.eventId);
+        cur.partialSeenAt = Date.now();
         cur.unsure = true;
         cur.manual = true;
         cur.state = 'failed';
@@ -1718,7 +1776,7 @@
       return queueDiscardNow(cur, false, true);
     }
 
-    function queueDiscardNow(e, keepInput, settled) {
+    function queueDiscardNow(e, keepInput, settled, clickedAt) {
       // 描いたときの内容でなく端末の今の内容で判断する（別のタブが送り直し始めた・結果が分からなくなったかもしれない）
       var cur = queueRead(QUEUE_PREFIX + e.id);
       if (!cur || cur.state === 'discarded') {
@@ -1736,7 +1794,7 @@
         return cancelOnServer(e).then(
           function (res) {
             delete queueCancelling[e.id];
-            if (!res.executed) return queueCancelledOnServer(e, res.partial);
+            if (!res.executed) return queueCancelledOnServer(e, res.partial, clickedAt);
             // 実行済みだった: 保存できた結果として外す（入力し直させない）
             if (!queueStillThere(e)) return render();
             queueSavedEpoch++;
@@ -4354,11 +4412,12 @@
         }))));
       }
       var obsolete = obsoleteStaffEntries(d.event.id);
+      var staffNow = queueActor().indexOf('staff:') === 0;
       if (obsolete.length) {
         wrap.appendChild(
           el('section', { className: 'panel', role: 'alert' }, [
-            el('h3', { text: '管理パスワードが変わる前のログインで残した保存待ち（' + obsolete.length + ' 件）' }),
-            el('p', { className: 'small', text: '管理パスワードが変更されたため、この端末に残ったこれらの試合結果はもう送れません（入力した点数は表示しません）。サーバーで保存されたかを確かめてから端末から片付けます。片付けるまで、この大会の進出・削除などの操作は止めています。' }),
+            el('h3', { text: (staffNow ? '管理パスワードが変わる前のログインで残した保存待ち（' : 'スタッフのログイン（管理パスワード）で残した保存待ち（') + obsolete.length + ' 件）' }),
+            el('p', { className: 'small', text: (staffNow ? '管理パスワードが変更されたため、この端末に残ったこれらの試合結果はもう送れません' : 'この端末で、スタッフのログインで入力した試合結果が送られずに残っています。今の管理パスワードでスタッフがログインし直すと送れます') + '（入力した点数は表示しません）。片付けると、サーバーで保存されたかを確かめ、まだ届いていない結果は送らずに端末から外します。片付けるまで、この大会の進出・削除などの操作は止めています。' }),
             el('div', { className: 'btn-row' }, [el('button', { className: 'btn btn--small', type: 'button', text: 'サーバーで確かめて片付ける', onClick: function () { resolveObsoleteStaff(d.event.id); } })]),
           ])
         );
@@ -4803,7 +4862,14 @@
       var reviewDraft = null;
       // 応答を待つ保存の結果が分からない試合: 送った入力（下書き）を見せたまま止める（同じ requestId で送り直すのはこの入力）
       var sentHold = unsureSave[m.id] !== undefined && !m.queued;
-      if (queuedLock && !sentHold) draft = null;
+      if (sentHold) {
+        // 送った内容を見せる（止めている間に書き換えた入力は state.drafts に残し、表示には使わない。Codex 監査 B-11）
+        var sr = unsureSent[m.id];
+        var sv = function (v) {
+          return v === null || v === undefined ? '' : String(v);
+        };
+        draft = sr && !sr.resultType ? { p1: sv(sets ? sr.p1Sets : sr.p1Legs), p2: sv(sets ? sr.p2Sets : sr.p2Legs), l1: sets ? sv(sr.p1Legs) : '', l2: sets ? sv(sr.p2Legs) : '' } : null;
+      } else if (queuedLock) draft = null;
       else if (!sentHold && draft && (specGone || (!staleBack && (draft.rev !== m.rev || locked)))) {
         // 別の画面で更新された試合の下書きは黙って捨てない（対戦者が変わったかもしれない）。入力欄には出さず、確かめて戻すか捨ててもらう
         if (specGone || draft.rev !== m.rev) reviewDraft = draft;
@@ -4823,7 +4889,7 @@
         if (x) x.disabled = locked;
       });
       if (l1) l1.className = l2.className = 'legs-input legs-input--small';
-      var draftMark = el('span', { className: 'match-editor__draft', text: '未保存の入力', hidden: !draft });
+      var draftMark = el('span', { className: 'match-editor__draft', text: '未保存の入力', hidden: !draft || sentHold });
       var onInput = function () {
         var prev = state.drafts[m.id];
         // 入力した人・戻した入力の印は、編集しても残す
@@ -6239,7 +6305,8 @@
         };
         box.appendChild(
           el('div', { className: 'btn-row' }, [
-            el('button', { className: 'btn', type: 'button', 'data-mut': true, disabled: !!stale, text: 'この順番で決める', onClick: function () { mutate('setManualOrder', Object.assign({ eventId: d.event.id, stageId: st.id, playerIds: order.slice() }, scope), '順位を決めました。').then(done); } }),
+            // 元にした順位が変わった並べ替えの確かめ中は保存させない（setBusy が戻しても押せないよう data-locked。Codex 監査 B-11）
+            el('button', { className: 'btn', type: 'button', 'data-mut': true, 'data-locked': stale ? '1' : null, disabled: !!stale, text: 'この順番で決める', onClick: function () { if (stale) return; mutate('setManualOrder', Object.assign({ eventId: d.event.id, stageId: st.id, playerIds: order.slice() }, scope), '順位を決めました。').then(done); } }),
             el('button', { className: 'btn btn--ghost', type: 'button', 'data-mut': true, text: '手動の順位を解除', onClick: function () { mutate('setManualOrder', Object.assign({ eventId: d.event.id, stageId: st.id, playerIds: [] }, scope), '解除しました。').then(done); } }),
           ])
         );

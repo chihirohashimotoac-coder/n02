@@ -216,3 +216,76 @@ test('途中まで書き込んだ保存の取り消しの問い合わせは、�
   assert.equal(late.cancelled, true);
   assert.equal(late.partial, true);
 });
+
+// Codex 監査 B-11: 取り消しの印はキャッシュ（消えることがある）でなく、消えない場所に残す
+test('取り消しの問い合わせの印は、キャッシュが消えた後に元の要求が届いても実行させない', () => {
+  const p = setupPair();
+  p.ok('initializeStorage');
+  const id = p.ok('createEvent', { name: '取り消しの印', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }).eventId;
+  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] });
+  const st = p.ok('eventDetail', { eventId: id }).stages[0];
+  p.ok('autoAssign', { eventId: id, stageId: st.id });
+  p.ok('generateMatches', { eventId: id, stageId: st.id });
+  const m = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches[0];
+  const save = { matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 };
+  assert.deepEqual(p.ok('saveMatchResult', { eventId: id }, { requestId: 'cancel-evict-000001', request: { cancel: true } }), { cancelled: true, partial: false });
+  p.clock.advance(ELEVEN_MINUTES);
+  const late = p.ok('saveMatchResult', save, { requestId: 'cancel-evict-000001' });
+  assert.equal(late.cancelled, true);
+  assert.equal(p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches[0].status, 'scheduled');
+  // 問い合わせ直しても同じ答え（取り消し済み）
+  assert.deepEqual(p.ok('saveMatchResult', {}, { requestId: 'cancel-evict-000001', request: { cancel: true } }), { cancelled: true, partial: false });
+});
+
+test('途中まで書いた保存の印は、別の操作が書き込みの目印を片付けた後も取り消しの問い合わせに partial と答える', () => {
+  const p = setupPair();
+  p.ok('initializeStorage');
+  const id = p.ok('createEvent', { name: '途中の印', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }).eventId;
+  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] });
+  const st = p.ok('eventDetail', { eventId: id }).stages[0];
+  p.ok('autoAssign', { eventId: id, stageId: st.id });
+  p.ok('generateMatches', { eventId: id, stageId: st.id });
+  const [m1, m2] = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches;
+  p.store.failSheets = ['History'];
+  assert.equal(p.call('saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: 3, p2Legs: 1 }, { requestId: 'partial-kept-000001' }).ok, false);
+  p.store.failSheets = [];
+  // 関係のない操作（別の試合の保存）が、残っていた書き込みの目印を片付ける
+  p.ok('saveMatchResult', { matchId: m2.id, rev: m2.rev, status: 'final', p1Legs: 3, p2Legs: 0 }, { requestId: 'partial-other-000001' });
+  // 同じ要求の再送は実行しない
+  assert.equal(p.call('saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: 3, p2Legs: 1 }, { requestId: 'partial-kept-000001' }).error.code, 'PARTIAL_WRITE');
+  p.clock.advance(ELEVEN_MINUTES);
+  assert.deepEqual(p.ok('saveMatchResult', {}, { requestId: 'partial-kept-000001', request: { cancel: true } }), { cancelled: true, partial: true });
+});
+
+test('主催者は、使えなくなったスタッフのログインの保存待ちを大会ごとの印で取り消せる。スタッフは他の大会の印を使えない', () => {
+  const p = setupPair();
+  p.ok('initializeStorage');
+  const auth = p.loginAs('organizer@example.org');
+  p.link(auth);
+  const id = p.ok('createEvent', { name: 'スタッフの片付け', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }, { auth }).eventId;
+  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] }, { auth });
+  const st = p.ok('eventDetail', { eventId: id }, { auth }).stages[0];
+  p.ok('autoAssign', { eventId: id, stageId: st.id }, { auth });
+  p.ok('generateMatches', { eventId: id, stageId: st.id }, { auth });
+  const d = p.ok('eventDetail', { eventId: id }, { auth });
+  const [m1, m2] = d.stages[0].groups[0].matches;
+  p.ok('setStaffPassword', { eventId: id, rev: d.event.rev, password: 'Shop-A-2026!' }, { auth });
+  const staff = p.staffLogin(id, 'Shop-A-2026!');
+  p.ok('saveMatchResult', { matchId: m2.id, rev: m2.rev, status: 'final', p1Legs: 3, p2Legs: 0 }, { auth: staff, requestId: 'staff-done-00000001' });
+  // スタッフの要求の答え: 実行済み・まだ届いていない
+  assert.deepEqual(p.ok('saveMatchResult', { eventId: id, staffOf: id }, { auth, requestId: 'staff-done-00000001', request: { cancel: true } }), { executed: true });
+  assert.deepEqual(p.ok('saveMatchResult', { eventId: id, staffOf: id }, { auth, requestId: 'staff-lost-00000001', request: { cancel: true } }), { cancelled: true, partial: false });
+  // 後から届いたスタッフの要求は実行しない
+  const late = p.ok('saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: 3, p2Legs: 1 }, { auth: staff, requestId: 'staff-lost-00000001' });
+  assert.equal(late.cancelled, true);
+  // 主催者自身の印とは分かれている
+  assert.deepEqual(p.ok('saveMatchResult', { eventId: id }, { auth, requestId: 'staff-done-00000001', request: { cancel: true } }), { cancelled: true, partial: false });
+  // 管理できない大会・スタッフのログインでは使えない
+  const other = p.loginAs('someone@example.org');
+  p.link(other);
+  assert.equal(p.call('saveMatchResult', { eventId: id, staffOf: id }, { auth: other, requestId: 'staff-x-0000000001', request: { cancel: true } }).error.code, 'NOT_FOUND');
+  assert.equal(p.call('saveMatchResult', { eventId: id, staffOf: id }, { auth: staff, requestId: 'staff-y-0000000001', request: { cancel: true } }).error.code, 'BAD_REQUEST');
+  // 取り消しの問い合わせ以外では staffOf を使えない（実行する要求の印を他人の印にしない）
+  const res = p.call('saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: 3, p2Legs: 1, staffOf: id }, { auth, requestId: 'staff-z-0000000001' });
+  assert.ok(res.ok ? !res.data.cancelled : true);
+});

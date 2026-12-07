@@ -1229,7 +1229,7 @@ test('まとめて確定の結果が分からない間は、その試合を新�
   const sentBefore = seen.length;
   // サーバーに同じ requestId の取り消しを確かめる（届いていない: 取り消し済みにする）
   await notice.getByRole('button', { name: 'サーバーで確かめて取り消す' }).click();
-  await expect(page.locator('#toast')).toContainText('取り消しました（サーバーでは実行されていません）');
+  await expect(page.locator('#toast')).toContainText('取り消しました（この保存はこの後も実行されません）');
   await expect(notice).toHaveCount(0);
   await expect(page.locator('.batch-bar').getByRole('button')).toBeVisible();
   expect(seen.length).toBe(sentBefore);
@@ -1832,4 +1832,197 @@ test('入力しかけた試合が別の画面で削除された: 戻せなかっ
   await expect(box).toContainText('会場の都合');
   await box.getByRole('button', { name: '閉じる' }).click();
   await expect(box).toHaveCount(0);
+});
+
+// ---- Codex 監査 B-11 ----
+
+test('まとめて確定の結果が分からない間: 止めた試合には送った点数を出し（後の入力は下書きに残す）、「最新の状態を読み込む」でも案内を消さず、結果を前提にする操作を止める。取り消しの問い合わせに点数を送らない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const seen = await interceptSaves(page, request, async ({ route }) => {
+    await gate;
+    return route.abort('connectionreset'); // サーバーに届かない
+  });
+  const cancels = [];
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.cancel) cancels.push(body);
+    return route.fallback();
+  });
+  const { card } = await openGroupD(page, request, sample);
+  for (const i of [0, 1]) {
+    await card(i).locator('input').nth(0).fill('3');
+    await card(i).locator('input').nth(1).fill('0');
+  }
+  await page.locator('.batch-bar').getByRole('button').click();
+  await expect.poll(() => seen.length).toBe(1);
+  // 応答を待つ間に、1 試合目の入力を逆の勝者に書き換えた
+  await card(0).locator('input').nth(0).fill('0');
+  await card(0).locator('input').nth(1).fill('3');
+  release();
+  const notice = page.locator('.toast--unconfirmed');
+  await expect(notice).toBeVisible({ timeout: 20000 });
+  // 止めた試合に出すのは送った点数（送り直すのはこの内容）
+  await expect(card(0).locator('input').nth(0)).toHaveValue('3');
+  await expect(card(0).locator('input').nth(1)).toHaveValue('0');
+  await notice.getByRole('button', { name: '最新の状態を読み込む' }).click();
+  await delay(1000);
+  await expect(notice).toBeVisible();
+  await expect(notice.getByRole('button', { name: 'サーバーで確かめて取り消す' })).toBeVisible();
+  // 結果が分からないうちは、結果を前提にする操作（削除の前のファイル保存）を止める
+  await openSettings(page, 'その他');
+  await page.getByRole('button', { name: /大会のデータを保存/ }).click();
+  await expect(page.locator('#toast')).toContainText('保存できたか分からない試合結果があります');
+  await notice.getByRole('button', { name: 'サーバーで確かめて取り消す' }).click();
+  await expect(notice).toHaveCount(0);
+  expect(cancels.length).toBe(1);
+  expect(cancels[0].payload).toEqual({ eventId: sample.event.id });
+  // 止めている間に書き換えた入力は、下書きとして戻る
+  await openTab(page, '試合結果');
+  await page.getByRole('button', { name: 'グループD', exact: true }).click();
+  await expect(card(0).locator('input').nth(0)).toHaveValue('0');
+  await expect(card(0).locator('input').nth(1)).toHaveValue('3');
+});
+
+test('まとめて確定の結果が分からない間に別のアカウントへ切り替わった: 送ったときのアカウントでなければ取り消し・送り直しをしない（止めた試合を外さない）', async ({ page, context, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const switched = { done: false };
+  let switchNow;
+  const switchGate = new Promise((r) => (switchNow = r));
+  const seen = await interceptSaves(page, request, async ({ route, forward, n }) => {
+    if (n === 1) {
+      await forward(); // 実行された（応答だけが消える）
+      switchNow();
+      while (!switched.done) await delay(100);
+    }
+    return route.abort('connectionreset');
+  });
+  const { card } = await openGroupD(page, request, sample);
+  for (const i of [0, 1]) {
+    await card(i).locator('input').nth(0).fill('3');
+    await card(i).locator('input').nth(1).fill('0');
+  }
+  await page.locator('.batch-bar').getByRole('button').click();
+  await switchGate;
+  // 同じ端末の別のタブで、別のアカウントでログインした（このタブのログインも切り替わる）
+  const other = await loginSession(request, 'someone-else@example.org');
+  const b = await context.newPage();
+  await routeAppsScript(b, request);
+  await b.goto(ADMIN_PAGE);
+  await b.evaluate((login) => localStorage.setItem('tpoc-google', JSON.stringify(login)), { session: other.session, email: 'someone-else@example.org', expiresAt: new Date(Date.now() + 3600e3).toISOString() });
+  switched.done = true;
+  const notice = page.locator('.toast--unconfirmed');
+  await expect(notice).toBeVisible({ timeout: 20000 });
+  await notice.getByRole('button', { name: 'サーバーで確かめて取り消す' }).click();
+  await expect(page.locator('#toast')).toContainText('送ったときのログインで確かめてください。');
+  await expect(notice).toBeVisible();
+  await notice.getByRole('button', { name: '同じ操作としてもう一度送る' }).click();
+  await expect(notice).toBeVisible();
+  expect(seen.every((x) => x.action === 'saveMatchResults')).toBe(true);
+  expect((await serverMatch(request, sample, sample.groups[3].matches[0].id)).status).toBe('final');
+});
+
+test('まとめて確定の取り消しがサーバーに届いた（答えは届かなかった）後に「同じ操作としてもう一度送る」: 保存できたと知らせず、止めた試合を外す', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ route, body, pass }) => {
+    if (seen.length <= 2) return route.abort('connectionreset'); // 最初の送信と自動の送り直しはサーバーに届かない
+    return pass();
+  });
+  const { card } = await openGroupD(page, request, sample);
+  for (const i of [0, 1]) {
+    await card(i).locator('input').nth(0).fill('3');
+    await card(i).locator('input').nth(1).fill('0');
+  }
+  await page.locator('.batch-bar').getByRole('button').click();
+  const notice = page.locator('.toast--unconfirmed');
+  await expect(notice).toBeVisible({ timeout: 20000 });
+  // 別の経路で取り消しがサーバーに届いた（この画面には答えが届かなかった）
+  const res = await (await request.post('/admin-post', { headers: { 'content-type': 'text/plain;charset=utf-8' }, data: JSON.stringify({ action: 'saveMatchResults', payload: { eventId: sample.event.id }, requestId: seen[0].requestId, auth: sample.auth, cancel: true }) })).json();
+  expect(res.data.cancelled).toBe(true);
+  await notice.getByRole('button', { name: '同じ操作としてもう一度送る' }).click();
+  await expect(page.locator('#toast')).toContainText('取り消し済みのため、実行されていません');
+  await expect(page.locator('#toast')).not.toContainText('前の送信で保存されていました');
+  await expect(notice).toHaveCount(0);
+  await expect(card(0).getByRole('button', { name: '確定', exact: true })).toBeVisible();
+  expect((await serverMatch(request, sample, sample.groups[3].matches[0].id)).status).not.toBe('final');
+});
+
+test('スタッフのログインがこの端末にない（管理パスワードを外した・ログアウトした）: 主催者がスタッフの保存待ちをサーバーで確かめて片付けられる（点数は送らない・見せない）', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const entry = { ...unsureEntry(sample, m1, 'staff-left-request-00001'), actor: 'staff:' + sample.event.id + '#' + 'a'.repeat(32), unsure: false, state: 'queued', manual: false, tries: 0 };
+  await seedEntry(page, entry);
+  await routeAppsScript(page, request);
+  const cancels = [];
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.cancel) cancels.push(body);
+    return route.fallback();
+  });
+  await openGroupD(page, request, sample);
+  const panel = page.getByRole('alert').filter({ hasText: 'スタッフのログイン（管理パスワード）で残した保存待ち（1 件）' });
+  await expect(panel).toBeVisible();
+  await expect(panel).not.toContainText('3-1');
+  await panel.getByRole('button', { name: 'サーバーで確かめて片付ける' }).click();
+  await expect(page.locator('#toast')).toContainText('片付けました');
+  await expect.poll(() => queueCount(page)).toBe(0);
+  expect(cancels.map((c) => c.payload)).toEqual([{ eventId: sample.event.id, staffOf: sample.event.id }]);
+  expect((await serverMatch(request, sample, m1.id)).status).not.toBe('final');
+});
+
+test('「途中まで書き込まれた」の知らせより前に続けて押した取り消しでは外さない（知らせの後に押した取り消しで外す）', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  await seedEntry(page, unsureEntry(sample, m1, 'partial-twice-request-0001'));
+  await routeAppsScript(page, request);
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (!body.cancel) return route.fallback();
+    await delay(800);
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, data: { cancelled: true, partial: true } }), headers: { 'access-control-allow-origin': '*' } });
+  });
+  const { card } = await openGroupD(page, request, sample);
+  const btn = card(1).getByRole('alert').getByRole('button', { name: 'この入力を取り消す' });
+  await btn.click();
+  await btn.click(); // 答えを待つ間にもう一度押した
+  await expect(card(1).getByRole('alert')).toContainText('途中まで書き込まれた可能性があります');
+  await delay(2500);
+  expect(await queueCount(page)).toBe(1);
+  await card(1).getByRole('alert').getByRole('button', { name: 'この入力を取り消す' }).click();
+  await expect.poll(() => queueCount(page)).toBe(0);
+});
+
+test('元にした順位が変わった手動の並べ替えの確かめ中は「この順番で決める」を押せない（描き直しでも押せるように戻さない）', async ({ context, request }) => {
+  const sample = await publishedSample(request);
+  const a = await context.newPage();
+  const b = await context.newPage();
+  for (const p of [a, b]) await routeAppsScript(p, request);
+  await openGroupD(a, request, sample);
+  await openTab(a, '組み合わせ');
+  const editor = a.locator('.manual-order');
+  await expect(editor).toHaveCount(1);
+  const first = (await editor.locator('.tb-item').nth(0).textContent()).replace(/^1\. /, '');
+  await editor.getByRole('button', { name: first + ' を下へ' }).click();
+  // 別のタブで、このグループの最下位の選手が勝った結果を保存した（順位が変わる）
+  const groupD = async () => (await adminCall(request, 'eventDetail', { eventId: sample.event.id }, sample.auth)).data.stages.flatMap((st) => st.groups || []).find((g) => g.id === sample.groups[3].id);
+  const before = (await groupD()).standings.map((r) => r.playerId);
+  const last = before[before.length - 1];
+  const m = (await groupD()).matches.find((x) => x.status !== 'final' && (x.p1.id === last || x.p2.id === last));
+  await b.goto(`${ADMIN_PAGE}#e=${sample.event.id}`);
+  await b.getByRole('button', { name: '試合結果', exact: true }).click();
+  await b.getByRole('button', { name: 'グループD', exact: true }).click();
+  await b.getByRole('button', { name: 'すべての状態', exact: true }).click();
+  const card = b.locator(`.match-editor[data-match-id="${m.id}"]`);
+  await card.locator('input').nth(0).fill(m.p1.id === last ? '3' : '0');
+  await card.locator('input').nth(1).fill(m.p1.id === last ? '0' : '3');
+  await card.getByRole('button', { name: '確定', exact: true }).click();
+  await waitSaved(b);
+  expect((await groupD()).standings.map((r) => r.playerId)).not.toEqual(before);
+  await expect(a.locator('.manual-order').getByRole('alert')).toContainText('別の画面で順位が変わったため');
+  await delay(500);
+  await expect(a.locator('.manual-order').getByRole('button', { name: 'この順番で決める' })).toBeDisabled();
 });
