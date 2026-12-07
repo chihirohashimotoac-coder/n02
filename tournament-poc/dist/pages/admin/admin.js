@@ -650,7 +650,11 @@
         // サーバーの実行の記録は 10 分のキャッシュだけ: 取り消しより前に実行されていたかは言い切らない（読み直した内容で確かめる。Codex 監査 B-15）
         toast('error', (data.partial ? 'この保存は取り消し済みです（途中まで書き込まれた可能性があります）。勝ち上がり・順位などの内容を確かめてください。' : 'この保存は取り消し済みです（この送り直しは実行していません。取り消しより前に実行されていたかは、読み直した内容で確かめてください）。') + (moved ? '（前の画面の操作）' : ''));
         queueSavedEpoch++; // 送る前に始めた読み込みを使い回さない
-        if (!moved) reloadCurrent();
+        // 後ろで読み直す（ほかの試合の入力しかけた訂正を消さない。Codex 監査 B-16）
+        if (!moved) {
+          if (state.eventId) loadDetail(state.eventId, true);
+          else reloadCurrent();
+        }
         return null;
       }
       var message = okMessage ? (typeof okMessage === 'function' ? okMessage(data) : okMessage) : '';
@@ -1478,7 +1482,9 @@
       var wait = 0;
       var pick = null;
       all.some(function (e) {
-        if (!state.eventId || e.eventId !== state.eventId || queueIsProblem(e)) return false;
+        if (!state.eventId || e.eventId !== state.eventId) return false;
+        // 利用者の判断を待つ保存待ち（自分の分）より後の分は先に送らない（準決勝の訂正を残したまま決勝を送らない。Codex 監査 B-16）
+        if (queueIsProblem(e)) return !!authFor(e);
         if (e.nextAt && e.nextAt > now) {
           // 待ち時間中の保存待ち（準決勝の訂正など）より後の分を先に送らない（決勝が古い対戦者のまま保存される。Codex 監査 B-15）
           wait = e.nextAt - now;
@@ -1730,7 +1736,7 @@
                   markPartial(cur);
                   return;
                 }
-                if (res.executed) queueSavedEpoch++;
+                queueSavedEpoch++; // 取り消し済みの答えでも、問い合わせより前の読み込みを使い回さない（Codex 監査 B-16）
                 queueRemove(cur);
               },
               function () {
@@ -1915,10 +1921,10 @@
           // 特殊な結果: 種類・勝者・理由・Leg を特殊な結果の欄に戻す
           state.specialOpen[x.matchId] = true;
           state.editing[x.matchId] = true; // 確定済みの試合の訂正なら、訂正の欄を開いたままにする
-          state.specialDraft[x.matchId] = { actor: x.actor, rev: x.rev, spec: p.spec || now.spec, type: p.resultType, winner: String(p.winnerSide || 1), note: p.note || '', l1: str(p.p1Legs), l2: str(p.p2Legs) };
+          state.specialDraft[x.matchId] = { actor: x.actor, rev: x.rev, spec: p.spec || now.spec, sides: x.sides, type: p.resultType, winner: String(p.winnerSide || 1), note: p.note || '', l1: str(p.p1Legs), l2: str(p.p2Legs) };
         } else {
           state.editing[x.matchId] = true; // 確定済みの試合の訂正なら、訂正の欄を開く（閉じた欄では下書きが捨てられる）
-          state.drafts[x.matchId] = { actor: draftOwner(), rev: x.rev, spec: p.spec || now.spec, fromQueue: true, p1: str(sets ? p.p1Sets : p.p1Legs), p2: str(sets ? p.p2Sets : p.p2Legs), l1: sets ? str(p.p1Legs) : '', l2: sets ? str(p.p2Legs) : '' };
+          state.drafts[x.matchId] = { actor: draftOwner(), rev: x.rev, spec: p.spec || now.spec, sides: x.sides, fromQueue: true, p1: str(sets ? p.p1Sets : p.p1Legs), p2: str(sets ? p.p2Sets : p.p2Legs), l1: sets ? str(p.p1Legs) : '', l2: sets ? str(p.p2Legs) : '' };
         }
       }
       paintQueue();
@@ -4791,6 +4797,11 @@
         back = null;
       }
       var backNote = null;
+      if (back && back.sides && (back.sides[0] !== (m.p1 ? m.p1.id : '') || back.sides[1] !== (m.p2 ? m.p2.id : ''))) {
+        // 入力した後に対戦者が変わった: 勝者は枠で入れるので欄に戻さない（Codex 監査 B-16）
+        backNote = el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力（' + (RESULT_TYPE_LABEL[back.type] || back.type) + '・理由「' + (back.note || '') + '」）は、その後にこの試合の対戦者が変わったため欄に戻していません。今の対戦者で入力し直してください。' });
+        back = null;
+      }
       if (back) {
         type.value = back.type;
         winner.value = back.winner;
@@ -4947,7 +4958,9 @@
       }
       // 保存できなかった入力を「入力し直す」で戻した下書きは、その後に試合が変わっても捨てない（知らせて確かめてもらう）
       // 入力した後に試合の形式（Best of など）が変わった下書き: 別の単位の欄に戻さない（値を見せて捨ててもらう）
-      var specGone = !!(draft && draft.spec && !sameSpec(draft.spec, m.spec));
+      // 入力した後に対戦者が変わった下書き（前の試合の訂正など）も入力欄に戻さない（点数は枠で入れるので別の選手に付く。Codex 監査 B-16）
+      var sidesGone = !!(draft && draft.sides && (draft.sides[0] !== (m.p1 ? m.p1.id : '') || draft.sides[1] !== (m.p2 ? m.p2.id : '')));
+      var specGone = !!(draft && ((draft.spec && !sameSpec(draft.spec, m.spec)) || sidesGone));
       var staleBack = !!(draft && !specGone && draft.fromQueue && draft.rev !== m.rev && !locked);
       // 保存待ち（別のタブの分を含む）で止めている間は、下書きを消さずに残す（表示には使わない）
       var reviewDraft = null;
@@ -4984,7 +4997,7 @@
       var onInput = function () {
         var prev = state.drafts[m.id];
         // 入力した人・戻した入力の印は、編集しても残す
-        state.drafts[m.id] = { actor: draftOwner(), fromQueue: !!(prev && prev.fromQueue), rev: m.rev, spec: m.spec, p1: p1.value, p2: p2.value, l1: l1 ? l1.value : '', l2: l2 ? l2.value : '' };
+        state.drafts[m.id] = { actor: draftOwner(), fromQueue: !!(prev && prev.fromQueue), rev: m.rev, spec: m.spec, sides: [m.p1 ? m.p1.id : '', m.p2 ? m.p2.id : ''], p1: p1.value, p2: p2.value, l1: l1 ? l1.value : '', l2: l2 ? l2.value : '' };
         draftMark.hidden = false;
         if (batchUi) batchUi();
       };
@@ -5073,7 +5086,7 @@
         staleBack ? el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力を戻しました。その後にこの試合の結果が変わっています。今の結果と対戦者を確かめてから保存してください。' }) : null,
         reviewDraft
           ? el('div', { className: 'match-editor__queue-box', role: 'alert' }, [
-              el('p', { className: 'error small', text: 'この画面で入力しかけた結果（' + (reviewDraft.p1 || '—') + '-' + (reviewDraft.p2 || '—') + '）は、その後にこの試合が別の画面で変わったため入力欄から外しました。' + (specGone ? 'この試合の形式（Best of など）が変わったため、入力欄には戻せません。今の形式で入力し直してください。' : '今の対戦者と結果を確かめてから、入力欄に戻すか捨ててください。') }),
+              el('p', { className: 'error small', text: 'この画面で入力しかけた結果（' + (reviewDraft.p1 || '—') + '-' + (reviewDraft.p2 || '—') + '）は、その後にこの試合が別の画面で変わったため入力欄から外しました。' + (sidesGone ? 'この試合の対戦者が変わったため、入力欄には戻せません。今の対戦者で入力し直してください。' : specGone ? 'この試合の形式（Best of など）が変わったため、入力欄には戻せません。今の形式で入力し直してください。' : '今の対戦者と結果を確かめてから、入力欄に戻すか捨ててください。') }),
               el('div', { className: 'btn-row' }, [
                 specGone ? null : el('button', { className: 'btn btn--small', type: 'button', text: '入力欄に戻す', onClick: function () { reviewDraft.rev = m.rev; if (m.storedStatus === 'final') state.editing[m.id] = true; render(); } }),
                 el('button', { className: 'btn btn--small btn--ghost', type: 'button', text: '捨てる', onClick: function () { delete state.drafts[m.id]; render(); } }),

@@ -2663,3 +2663,103 @@ test('保存待ちの送り直しに AUTH_NOT_CONFIGURED が返った: 同じロ
   expect(stored[0].manual).toBe(true);
   expect(stored[0].unsure).toBe(true);
 });
+
+// ---- Codex 監査 B-16 ----
+
+test('利用者の判断を待つ保存待ち（訂正など）がある間は、その後に入れた保存待ちを先に送らない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const [m0, m1] = sample.groups[3].matches;
+  const base = { v: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', createdAt: Date.now() };
+  const first = { ...base, seq: 1, id: 'manual-first-request-001', matchId: m0.id, rev: m0.rev, state: 'retry', manual: true, tries: 5, message: '混雑のため保存できませんでした。', payload: { matchId: m0.id, rev: m0.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '0', spec: m0.spec } };
+  const second = { ...base, seq: 2, id: 'manual-second-request-01', matchId: m1.id, rev: m1.rev, state: 'queued', message: '', payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1', spec: m1.spec } };
+  await page.addInitScript((list) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    for (const e of list) localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
+  }, [first, second]);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ pass }) => pass());
+  const { card } = await openGroupD(page, request, sample);
+  await delay(3000);
+  expect(seen).toEqual([]);
+  // 前の保存待ちを送ると、その後に続けて送る
+  await card(0).getByRole('button', { name: '同じ操作としてもう一度送る' }).click();
+  await expect.poll(() => seen.map((s) => s.requestId), { timeout: 20000 }).toEqual([first.id, second.id]);
+});
+
+test('「入力し直す」で戻した点数: 戻した後の読み直しで対戦者が変わっていたら、入力欄に入れず確かめてもらう', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const entry = { ...unsureEntry(sample, m1, 'restore-sides-request-01'), unsure: false, state: 'failed', manual: true, tries: 1, message: '入力を確かめてください。', sides: [m1.p1.id, m1.p2.id], payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1', spec: m1.spec } };
+  await seedEntry(page, entry);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  // この後の読み直しでは、その試合の 1 番目の選手が入れ替わっている（前の試合の訂正などを模す）
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.action !== 'eventDetail') return route.fallback();
+    const r = await request.post('/admin-post', { headers: { 'content-type': 'text/plain;charset=utf-8' }, data: route.request().postData() || '' });
+    const res = await r.json();
+    for (const st of res.data.stages || []) for (const g of st.groups || []) for (const m of g.matches || []) if (m.id === m1.id) m.p1 = { ...m.p1, id: 'PLY-REPLACED-0001', name: '入れ替わった選手' };
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(res), headers: { 'access-control-allow-origin': '*' } });
+  });
+  await card(1).getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await expect(card(1)).toContainText('この試合の対戦者が変わったため、入力欄には戻せません');
+  await expect(card(1).locator('input').nth(0)).not.toHaveValue('3');
+  await expect(card(1).getByRole('button', { name: '入力欄に戻す' })).toHaveCount(0);
+});
+
+test('まとめて確定の送り直しに「取り消し済み」と返っても、ほかの確定済みの試合で入力しかけた訂正を消さない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m2 = sample.groups[3].matches[2];
+  expect((await adminCall(request, 'saveMatchResult', { matchId: m2.id, rev: m2.rev, status: 'final', p1Legs: '3', p2Legs: '0', spec: m2.spec }, sample.auth)).ok).toBe(true);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ route, pass, n }) => (n <= 2 ? route.abort('connectionreset') : pass()));
+  const { card } = await openGroupD(page, request, sample);
+  for (const i of [0, 1]) {
+    await card(i).locator('input').nth(0).fill('3');
+    await card(i).locator('input').nth(1).fill('0');
+  }
+  await page.locator('.batch-bar').getByRole('button').click();
+  const notice = page.locator('.toast--unconfirmed');
+  await expect(notice).toBeVisible({ timeout: 20000 });
+  // 取り消しはサーバーに届いた（この画面には答えが届かなかった）
+  await request.post('/admin-post', { headers: { 'content-type': 'text/plain;charset=utf-8' }, data: JSON.stringify({ action: 'saveMatchResults', payload: { eventId: sample.event.id }, requestId: seen[0].requestId, auth: sample.auth, cancel: true }) });
+  // 確定済みの別の試合を訂正しかける
+  await card(2).getByRole('button', { name: '訂正', exact: true }).click();
+  await card(2).locator('input').nth(0).fill('2');
+  await notice.getByRole('button', { name: '同じ操作としてもう一度送る' }).click();
+  await expect(page.locator('#toast')).toContainText('この保存は取り消し済みです');
+  await delay(1500);
+  await expect(card(2).locator('input').nth(0)).toHaveValue('2');
+});
+
+test('スタッフの保存待ちの片付けで「取り消し済み」と返った: 片付けより前に始めた読み込み（保存より前の内容）を使わずに読み直す', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const entry = { ...unsureEntry(sample, m1, 'staff-cancel-stale-0001'), actor: 'staff:' + sample.event.id + '#' + 'a'.repeat(32), unsure: false, state: 'queued', manual: false, tries: 0 };
+  await seedEntry(page, entry);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  let reads = 0;
+  let hold = false;
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.cancel) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, data: { cancelled: true, partial: false } }), headers: { 'access-control-allow-origin': '*' } });
+    if (body.action !== 'eventDetail' || !hold) return route.fallback();
+    const r = await request.post('/admin-post', { headers: { 'content-type': 'text/plain;charset=utf-8' }, data: route.request().postData() || '' });
+    const text = await r.text();
+    if (reads++ === 0) await delay(5000);
+    return route.fulfill({ status: 200, contentType: 'application/json', body: text, headers: { 'access-control-allow-origin': '*' } });
+  });
+  hold = true;
+  await page.getByRole('button', { name: '最新に更新' }).click();
+  await delay(300);
+  // スタッフの保存は（応答が届かないまま）サーバーで実行されていた
+  expect((await adminCall(request, 'saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: '3', p2Legs: '1', spec: m1.spec }, sample.auth)).ok).toBe(true);
+  const panel = page.getByRole('alert').filter({ hasText: 'スタッフのログイン（管理パスワード）で残した保存待ち（1 件）' });
+  await panel.getByRole('button', { name: 'サーバーで確かめて片付ける' }).click();
+  await expect(page.locator('#toast')).toContainText('片付けました');
+  await delay(6000);
+  await expect(card(1).locator('.status')).toHaveText('確定済み');
+});
