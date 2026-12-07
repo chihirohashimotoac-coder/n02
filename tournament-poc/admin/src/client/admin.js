@@ -639,7 +639,8 @@
       }
       toast('error', (err && err.message) || 'エラーが発生しました。');
       if (err && (err.code === 'CONFLICT' || err.code === 'NOT_FOUND' || err.code === 'ALREADY_FINAL') && state.eventId && state.detail) {
-        loadDetail(state.eventId);
+        // 後ろで読み直す（開いている訂正の欄・入力しかけた値を消さない。Codex 監査 B-23）
+        loadDetail(state.eventId, true);
       }
     }
 
@@ -1290,7 +1291,8 @@
         var e = map[m.id];
         // サーバーが拒んだ（結果が分からなかったことのない）保存待ち: 確定・勝者として重ねない（入力は案内の中だけに出す。Codex 監査 B-18）
         // 結果が分からなかった後に競合した（別の人の変更）保存待ちも重ねない（Codex 監査 B-22）
-        if (e.state === 'conflict' || (e.state === 'failed' && !e.unsure)) return Object.assign({}, m, { queued: e });
+        // 状態を端末に書けず止めた保存待ち（端末には送る前の状態が残る）も重ねない（Codex 監査 B-23）
+        if (e.state === 'conflict' || (e.state === 'failed' && !e.unsure) || queueStalled[e.id]) return Object.assign({}, m, { queued: e });
         // 版か形式が違う（形式の変更は版を変えない）: 入力した点数を今の形式で数えて見せない（案内の中だけに入力した単位で出す）
         return e.rev === m.rev && (!e.payload.spec || sameSpec(e.payload.spec, m.spec)) ? overlayMatch(m, e) : Object.assign({}, m, { queued: e });
       });
@@ -2002,6 +2004,14 @@
         var keys = p.resultType ? ['type', 'winner', 'note', 'l1', 'l2'] : ['p1', 'p2', 'l1', 'l2'];
         var mine = p.resultType ? state.specialDraft[e.matchId] : state.drafts[e.matchId];
         if (mine && mine.actor === restored.actor && keys.some(function (k) { return (mine[k] || '') !== restored[k]; })) why = 'この試合には、この画面で入力しかけた別の内容があるため';
+        // 開いている特殊な結果の欄に入力しかけた値（下書きに持たない）も見る: 欄ごとに混ぜて戻さない（Codex 監査 B-23）
+        var form = {};
+        ['type', 'winner', 'note', 'l1', 'l2'].forEach(function (k) {
+          var x = doc.getElementById('sp-' + e.matchId + '-' + k);
+          if (x) form[k] = x.value;
+        });
+        var typed = form.type !== undefined && (form.note || form.l1 || form.l2 || form.type !== 'walkover' || form.winner !== '1');
+        if (!why && p.resultType && typed && ['type', 'winner', 'note', 'l1', 'l2'].some(function (k) { return form[k] !== restored[k]; })) why = 'この試合には、この画面で入力しかけた別の内容があるため';
       }
       if (keepInput && why) {
         keepInput = false;
@@ -4910,7 +4920,11 @@
         winner.value = back.winner;
         note.value = back.note;
         if (back.spec && !sameSpec(back.spec, m.spec)) {
-          // 形式が変わった: その時点の Leg 数（形式で意味が変わる）は戻さない
+          // 形式が変わった: その時点の Leg 数（形式で意味が変わる）は戻さない。値は閉じるまで残る案内に出す（Codex 監査 B-23）
+          if (back.l1 || back.l2) {
+            (state.lostInput[m.id] = state.lostInput[m.id] || []).push({ actor: draftOwner(), eventId: state.detail ? state.detail.event.id : '', name: 'その時点の Leg', value: (back.l1 || '—') + ' - ' + (back.l2 || '—') });
+            back.l1 = back.l2 = '';
+          }
           backNote = el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力を戻しました。その後にこの試合の形式（Best of など）が変わったため、その時点の Leg 数は戻していません。今の形式で確かめてから確定してください。' });
         } else {
           l1.value = back.l1;
@@ -4945,6 +4959,18 @@
                 note.focus();
                 toast('error', '不戦勝・途中棄権・失格の理由を入力してください。');
                 return;
+              }
+              // その時点の Leg 数（途中棄権・失格）: サーバーと同じ規則で先に確かめる（拒まれる結果を勝者として出さない。Codex 監査 B-23）
+              var a = l1.value.trim();
+              var b = l2.value.trim();
+              if (type.value !== 'walkover' && (a !== '' || b !== '')) {
+                var sp = m.spec || { format: 'legs', bestOf: m.bestOf };
+                var bad = a === '' || b === '' ? '取得 Leg 数は両方入力するか、両方空欄にしてください' : sets ? checkSetLegs('live', '0', '0', a, b, sp.setBestOf) : sp.format === 'fixed' ? checkFixed('live', a, b, sp.bestOf) : checkResult('live', a, b, sp.bestOf);
+                if (bad) {
+                  l1.focus();
+                  toast('error', '棄権・失格の時点の Leg 数は、まだ勝敗が決まっていない数にしてください（' + bad + '）。');
+                  return;
+                }
               }
               var sent = { type: type.value, winner: winner.value, note: note.value, l1: l1.value, l2: l2.value };
               // 応答を待つ間の描き直し（確定した試合）でもこの欄を残す: 待つ間に書き換えた値を描き直しで消さない（Codex 監査 B-13）

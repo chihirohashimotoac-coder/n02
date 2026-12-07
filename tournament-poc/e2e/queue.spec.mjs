@@ -3203,3 +3203,124 @@ test('セット制: Leg 数（合計）を片方だけ入れた結果は保存�
   expect(await queueCount(page)).toBe(0);
   await expect(card(m0).locator('.match-editor__winner')).toHaveCount(0);
 });
+
+// ---- Codex 監査 B-23 ----
+
+test('特殊な結果を「入力し直す」: このタブの開いている特殊な結果の欄に入力しかけた値と、欄ごとに混ぜて戻さない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  const sp = (k) => page.locator(`#sp-${m1.id}-${k}`);
+  await card(1).getByRole('button', { name: '不戦勝・棄権・失格' }).click();
+  await sp('type').selectOption('retired');
+  await sp('winner').selectOption('2');
+  await sp('l1').fill('2');
+  await sp('l2').fill('1');
+  await sp('note').fill('このタブの理由');
+  // 別のタブが入れた特殊な結果（勝者 1・理由 B）が拒まれた
+  const entry = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 1, message: '取得 Leg 数は両方入力するか、両方空欄にしてください。', createdAt: Date.now(), id: 'special-mix-redo-req-001', matchId: m1.id, rev: m1.rev, state: 'failed', manual: true, sides: [m1.p1.id, m1.p2.id], payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, resultType: 'retired', winnerSide: 1, note: '別のタブの理由', p1Legs: '0', p2Legs: '', spec: m1.spec } };
+  await page.evaluate((e) => {
+    const key = 'tpoc-q:' + e.id;
+    localStorage.setItem(key, JSON.stringify(e));
+    window.dispatchEvent(new StorageEvent('storage', { key, oldValue: null, newValue: JSON.stringify(e), storageArea: localStorage }));
+  }, entry);
+  await card(1).getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await expect(page.locator('#toast')).toContainText('この画面で入力しかけた別の内容があるため');
+  await expect(card(1)).toContainText('別のタブの理由');
+  // 欄に残っているのは、このタブで入力しかけた値だけ（混ざっていない）
+  if (await sp('type').count()) {
+    await expect(sp('winner')).toHaveValue('2');
+    await expect(sp('note')).toHaveValue('このタブの理由');
+    await expect(sp('l1')).toHaveValue('2');
+    await expect(sp('l2')).toHaveValue('1');
+  } else {
+    await expect(card(1)).toContainText('このタブの理由');
+  }
+});
+
+test('特殊な結果を「入力し直す」: 形式が変わって欄に戻せないその時点の Leg 数は、閉じるまで残る案内に出す', async ({ page, request }) => {
+  const s = await smallEvent(request, { format: 'sets', bestOf: 5, setBestOf: 3 }, 2);
+  const m = s.matches[0];
+  const entry = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: s.id, okMessage: '', tries: 1, message: 'この試合の形式（Best of など）が別の画面で変わりました。', createdAt: Date.now(), id: 'special-spec-legs-req-01', matchId: m.id, rev: m.rev, state: 'conflict', sides: [m.p1.id, m.p2.id], payload: { matchId: m.id, rev: m.rev, status: 'final', correction: false, resultType: 'retired', winnerSide: 2, note: '体調不良', p1Legs: '1', p2Legs: '0', spec: m.spec } };
+  await seedEntry(page, entry);
+  const card = await openSmall(page, request, s);
+  const st = (await adminCall(request, 'eventDetail', { eventId: s.id }, s.auth)).data.stages[0];
+  expect((await adminCall(request, 'updateStage', { stageId: st.id, rev: st.rev, rule: { format: 'sets', bestOf: 5, setBestOf: 5 } }, s.auth)).ok).toBe(true);
+  await page.getByRole('button', { name: '最新に更新' }).click();
+  await delay(1500);
+  await card(m).getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await expect(card(m)).toContainText('その時点の Leg「1 - 0」');
+  await card(m).getByRole('button', { name: '特殊な結果を閉じる' }).click();
+  await expect(card(m)).toContainText('その時点の Leg「1 - 0」');
+});
+
+test('まとめて確定が競合で拒まれても、別の試合の開いている訂正の欄と入力しかけた値を消さない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const [m0] = sample.groups[3].matches;
+  expect((await adminCall(request, 'saveMatchResult', { matchId: m0.id, rev: m0.rev, status: 'final', p1Legs: '3', p2Legs: '0', spec: m0.spec }, sample.auth)).ok).toBe(true);
+  await routeAppsScript(page, request);
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.action !== 'saveMatchResults') return route.fallback();
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: false, error: { code: 'CONFLICT', message: 'ほかの人が先に更新しました。' } }), headers: { 'access-control-allow-origin': '*' } });
+  });
+  const { card } = await openGroupD(page, request, sample);
+  await card(0).getByRole('button', { name: '訂正' }).click();
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('2');
+  for (const i of [1, 2]) {
+    await card(i).locator('input').nth(0).fill('3');
+    await card(i).locator('input').nth(1).fill('1');
+  }
+  await page.getByRole('button', { name: '2 試合をまとめて確定' }).click();
+  await expect(page.locator('#toast')).toContainText('ほかの人が先に更新しました');
+  await delay(2000);
+  await expect(card(0).locator('input').nth(0)).toHaveValue('3');
+  await expect(card(0).locator('input').nth(1)).toHaveValue('2');
+});
+
+test('特殊な結果（途中棄権・失格）: その時点の Leg 数を片方だけ入れた結果は保存待ちに入れない', async ({ page, request }) => {
+  const s = await smallEvent(request, { format: 'sets', bestOf: 5, setBestOf: 3 }, 2);
+  const card = await openSmall(page, request, s);
+  const m = s.matches[0];
+  const sp = (k) => page.locator(`#sp-${m.id}-${k}`);
+  await card(m).getByRole('button', { name: '不戦勝・棄権・失格' }).click();
+  await sp('type').selectOption('retired');
+  await sp('l1').fill('1');
+  await sp('note').fill('体調不良');
+  await card(m).getByRole('button', { name: '特殊な結果で確定' }).click();
+  await expect(page.locator('#toast')).toContainText('両方入力するか、両方空欄にしてください');
+  expect(await queueCount(page)).toBe(0);
+  await expect(card(m).locator('.match-editor__winner')).toHaveCount(0);
+});
+
+test('保存待ちの状態を端末に書けず止めたときは、端末に残る送る前の状態で勝者を重ねない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  await interceptSaves(page, request, async ({ route, reply, n }) => {
+    if (n === 1) return route.abort('failed');
+    return reply(JSON.stringify({ ok: false, error: { code: 'CONFLICT', message: 'ほかの人が先に更新しました。' } }));
+  });
+  const { card } = await openGroupD(page, request, sample);
+  // 競合の状態だけを書けない（保存領域がいっぱい）
+  await page.evaluate(() => {
+    const orig = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      if (String(k).startsWith('tpoc-q:') && String(v).includes('"state":"conflict"')) throw new DOMException('full', 'QuotaExceededError');
+      return orig.call(this, k, v);
+    };
+  });
+  let hold = false;
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (hold && body.action === 'eventDetail') await delay(8000);
+    return route.fallback();
+  });
+  hold = true;
+  await card(1).locator('input').nth(0).fill('3');
+  await card(1).locator('input').nth(1).fill('1');
+  await card(1).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(page.locator('#toast')).toContainText('保存領域がいっぱい', { timeout: 6000 });
+  await expect(card(1).locator('.match-editor__winner')).toHaveCount(0, { timeout: 2000 });
+});
