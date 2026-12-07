@@ -3066,3 +3066,65 @@ test('外す直前の取り消しの印だけが端末に残った保存待ち�
   expect(seen.length).toBe(1);
   expect(seen[0].requestId).not.toBe('leftover-discard-mark-01');
 });
+
+// ---- Codex 監査 B-21 ----
+
+test('「入力し直す」で入力欄に戻せなかった結果は、Leg 数を含めて、閉じるまで残る案内に出す', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const entry = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 1, message: 'この試合の形式（Best of など）が別の画面で変わりました。', createdAt: Date.now(), id: 'redo-lost-legs-request-01', matchId: m1.id, rev: m1.rev, state: 'conflict', sides: [m1.p1.id, m1.p2.id], payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Sets: '3', p2Sets: '1', p1Legs: '6', p2Legs: '3', spec: { format: 'sets', bestOf: 5, setBestOf: 3 } } };
+  await seedEntry(page, entry);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  await card(1).getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await expect(page.locator('#toast')).toContainText('3 - 1 Sets（6 - 3 Legs）');
+  const box = card(1).getByRole('alert').filter({ hasText: '欄に戻せませんでした' });
+  await expect(box).toContainText('入力していた結果「3 - 1 Sets（6 - 3 Legs）」');
+  // 知らせが消えた後も残る
+  await delay(7000);
+  await expect(box).toBeVisible();
+});
+
+test('サーバーが拒んだ保存待ち: 読み直しを待つ間も、拒まれた結果を勝者として出さない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  await interceptSaves(page, request, async ({ reply }) => {
+    await delay(800);
+    return reply(JSON.stringify({ ok: false, error: { code: 'LOCKED', message: '決勝が始まっているため変更できません。' } }));
+  });
+  const { card } = await openGroupD(page, request, sample);
+  let hold = false;
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (hold && body.action === 'eventDetail') await delay(8000);
+    return route.fallback();
+  });
+  hold = true;
+  await card(1).locator('input').nth(0).fill('3');
+  await card(1).locator('input').nth(1).fill('1');
+  await card(1).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(page.locator('#toast')).toContainText('試合結果を保存できませんでした');
+  await expect(card(1).locator('.match-editor__winner')).toHaveCount(0, { timeout: 3000 });
+  await expect(card(1).getByRole('alert')).toContainText('決勝が始まっているため変更できません', { timeout: 3000 });
+});
+
+test('セット制: Leg 数（合計）がセット数と合わない結果は保存待ちに入れず、勝者を出さない', async ({ page, request }) => {
+  const s = await smallEvent(request, { format: 'sets', bestOf: 5, setBestOf: 3 }, 2);
+  const card = await openSmall(page, request, s);
+  const seen = await interceptSaves(page, request, async ({ pass }) => pass());
+  const m0 = s.matches[0];
+  const inputs = card(m0).locator('input');
+  await inputs.nth(0).fill('3');
+  await inputs.nth(1).fill('0');
+  await inputs.nth(2).fill('3');
+  await inputs.nth(3).fill('0');
+  await card(m0).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(card(m0).locator('.match-editor__msg')).toHaveText('取得 Leg 数がセット数と合いません（各セットは先に 2 Leg）');
+  expect(await queueCount(page)).toBe(0);
+  await expect(card(m0).locator('.match-editor__winner')).toHaveCount(0);
+  // 合う Leg 数なら保存する
+  await inputs.nth(2).fill('6');
+  await card(m0).getByRole('button', { name: '確定', exact: true }).click();
+  await waitSaved(page);
+  expect(seen.length).toBe(1);
+});
