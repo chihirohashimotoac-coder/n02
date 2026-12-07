@@ -2872,3 +2872,64 @@ test('スタッフの保存待ちの片付けで最初に「途中まで書き�
   await expect(card(1).locator('.status')).toContainText('確定');
   await expect(card(1).locator('.status')).not.toContainText('未開始');
 });
+
+// ---- Codex 監査 B-18 ----
+
+test('同じ端末に別のログインが入れた訂正の保存待ちがあれば、その後に入れた自分の保存待ちを先に送らない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const [m0, m1] = sample.groups[3].matches;
+  const other = { v: 1, seq: 1, actor: owner('someone-else@example.org'), eventId: sample.event.id, okMessage: '', message: '', createdAt: Date.now(), id: 'hidden-fix-request-0001', matchId: m0.id, rev: m0.rev, state: 'queued', payload: { matchId: m0.id, rev: m0.rev, status: 'final', correction: true, p1Legs: '0', p2Legs: '3', spec: m0.spec } };
+  const mine = { v: 1, seq: 2, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', message: '', createdAt: Date.now(), id: 'after-hidden-request-001', matchId: m1.id, rev: m1.rev, state: 'queued', payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1', spec: m1.spec } };
+  await page.addInitScript((list) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    for (const e of list) localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e));
+  }, [other, mine]);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ pass }) => pass());
+  await openGroupD(page, request, sample);
+  await delay(3000);
+  expect(seen).toEqual([]);
+});
+
+test('保存待ちを待っていた操作: 別のタブで保存できずに外された知らせが、端末が空になった後に届いても送らない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m0 = sample.groups[3].matches[0];
+  // 次に送るのは 1 分後の保存待ち（このタブからはまだ送らない）
+  const entry = { ...unsureEntry(sample, m0, 'late-storage-event-0001'), unsure: false, state: 'retry', manual: false, tries: 1, nextAt: Date.now() + 60000 };
+  await seedEntry(page, entry);
+  await routeAppsScript(page, request);
+  const orders = [];
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.action === 'setManualOrder') orders.push(body);
+    return route.fallback();
+  });
+  await openGroupD(page, request, sample);
+  await openTab(page, '組み合わせ');
+  await page.locator('.manual-order').getByRole('button', { name: '手動の順位を解除' }).click();
+  await expect(page.locator('#busy-indicator')).toHaveText('試合結果の保存を待っています…');
+  // 別のタブ: 拒まれて（判断待ち）→「入力し直す」で外した。このタブには、端末が空になった後で 2 つの知らせが届く
+  // （Chromium はタブごとの写しを知らせと同時に更新するので、実際の 2 タブではこの順にならない。ほかのブラウザ・知らせの遅れを模す）
+  await page.evaluate((e) => {
+    const key = 'tpoc-q:' + e.id;
+    const failed = JSON.stringify({ ...e, state: 'failed', manual: true, message: '結果が正しくありません。' });
+    localStorage.removeItem(key);
+    window.dispatchEvent(new StorageEvent('storage', { key, oldValue: JSON.stringify(e), newValue: failed, storageArea: localStorage }));
+    window.dispatchEvent(new StorageEvent('storage', { key, oldValue: failed, newValue: null, storageArea: localStorage }));
+  }, entry);
+  await expect(page.locator('#toast')).toContainText('保存できていない試合結果があるため、操作を送っていません');
+  await delay(1500);
+  expect(orders).toEqual([]);
+});
+
+test('サーバーが拒んだ保存待ち（結果が分からなかったことはない）は、確定・勝者として重ねて見せない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  await seedEntry(page, { ...unsureEntry(sample, m1, 'rejected-overlay-req-001'), unsure: false, state: 'failed', manual: true, tries: 1, message: '結果が正しくありません。' });
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  await expect(card(1).getByRole('alert')).toContainText('3-1');
+  await expect(card(1).locator('.status')).not.toContainText('確定');
+  await expect(card(1).locator('.match-editor__winner')).toHaveCount(0);
+});

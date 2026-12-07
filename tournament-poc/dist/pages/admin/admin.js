@@ -1054,6 +1054,12 @@
     var mutationInFlight = false;
     var queueTimer = null;
     var queueWaiters = [];
+    // 大会ごとに、保存待ちが判断待ちになった・保存できずに外された（取り消し・入力し直し）回数（このタブ・別のタブ）。
+    // 保存待ちを待っていた操作は、待つ間にこれが増えたら送らない（別のタブで直されて端末が空になっていても。Codex 監査 B-18）
+    var queueTrouble = {};
+    function noteQueueTrouble(e) {
+      if (e && e.eventId) queueTrouble[e.eventId] = (queueTrouble[e.eventId] || 0) + 1;
+    }
     var queueLock = win.navigator && win.navigator.locks && typeof win.navigator.locks.request === 'function' ? win.navigator.locks : null;
 
     function queueRead(key) {
@@ -1184,7 +1190,7 @@
       if (!queueActive(eventId)) return Promise.resolve();
       if (queueProblems(eventId)) return Promise.resolve('problem');
       return new Promise(function (resolve) {
-        queueWaiters.push({ eventId: eventId, resolve: resolve });
+        queueWaiters.push({ eventId: eventId, resolve: resolve, trouble: queueTrouble[eventId] || 0 });
         pumpQueue();
       });
     }
@@ -1192,9 +1198,10 @@
     function wakeWaiters() {
       queueWaiters = queueWaiters.filter(function (w) {
         // 別の大会へ移った: その大会の保存待ちは送らないので待たない（待っていた操作は送らずに知らせる）
-        if (w.eventId === state.eventId && queueActive(w.eventId) && !queueProblems(w.eventId)) return true;
-        // 待つ間に利用者の判断を待つ保存待ちができた: 待っていた操作は送らない（後で直されても、確かめ直してもらう。Codex 監査 B-17）
-        w.resolve(w.eventId === state.eventId && queueProblems(w.eventId) ? 'problem' : '');
+        var troubled = w.eventId === state.eventId && (queueProblems(w.eventId) || (queueTrouble[w.eventId] || 0) !== w.trouble);
+        if (w.eventId === state.eventId && queueActive(w.eventId) && !troubled) return true;
+        // 待つ間に利用者の判断を待つ保存待ちができた・保存できずに外された: 待っていた操作は送らない（後で直されても、確かめ直してもらう。Codex 監査 B-17・B-18）
+        w.resolve(troubled ? 'problem' : '');
         return false;
       });
     }
@@ -1258,6 +1265,8 @@
         if (!map[m.id]) return m;
         // サーバーの版が変わった（別の人の変更・前の試合の訂正で対戦者が変わったなど）: サーバーの内容を出し、入力は案内の中だけに出す
         var e = map[m.id];
+        // サーバーが拒んだ（結果が分からなかったことのない）保存待ち: 確定・勝者として重ねない（入力は案内の中だけに出す。Codex 監査 B-18）
+        if ((e.state === 'failed' || e.state === 'conflict') && !e.unsure) return Object.assign({}, m, { queued: e });
         // 版か形式が違う（形式の変更は版を変えない）: 入力した点数を今の形式で数えて見せない（案内の中だけに入力した単位で出す）
         return e.rev === m.rev && (!e.payload.spec || sameSpec(e.payload.spec, m.spec)) ? overlayMatch(m, e) : Object.assign({}, m, { queued: e });
       });
@@ -1496,6 +1505,12 @@
       var now = Date.now();
       var wait = 0;
       var pick = null;
+      // 別のログインが入れた訂正（前の試合の勝者を変えうる）より後の分は先に送らない（決勝を古い対戦者のまま保存しない。Codex 監査 B-18）
+      var actor = queueActor();
+      var hiddenFix = Infinity;
+      all.forEach(function (e) {
+        if (e.eventId === state.eventId && e.actor !== actor && e.payload && e.payload.correction && e.seq < hiddenFix) hiddenFix = e.seq;
+      });
       all.some(function (e) {
         if (!state.eventId || e.eventId !== state.eventId) return false;
         // 利用者の判断を待つ保存待ち（自分の分）より後の分は先に送らない（準決勝の訂正を残したまま決勝を送らない。Codex 監査 B-16）
@@ -1506,6 +1521,7 @@
           return true;
         }
         if (!authFor(e)) return false;
+        if (e.seq > hiddenFix) return true;
         pick = e;
         return true;
       });
@@ -1687,6 +1703,7 @@
         toast('error', '試合結果を保存できませんでした: ' + e.message);
       }
       if (!queueSave(e)) queueStall(e);
+      if (queueIsProblem(e)) noteQueueTrouble(e);
       if (e.state === 'conflict' || e.state === 'failed') {
         if (state.detail && state.detail.event.id === e.eventId) loadDetail(e.eventId, true);
       } else queueRepaint(e.eventId);
@@ -1839,6 +1856,7 @@
       cur.state = 'failed';
       cur.message = 'この保存は途中まで書き込まれた可能性があります（取り消し済みのため、この結果はもう送られません）。「最新に更新」で勝ち上がり・順位などの内容を確かめてから、もう一度「この入力を取り消す」を押してください。';
       if (!queueSave(cur)) queueStall(cur);
+      noteQueueTrouble(cur);
     }
 
     function queueDiscardNow(e, keepInput, settled, clickedAt) {
@@ -1900,6 +1918,7 @@
         return;
       }
       delete queueMine[e.id];
+      noteQueueTrouble(e);
       queueRemove(e);
       // 結果が分からなかった保存待ち: サーバーの内容を読み直せるまで、その試合を入力させない（新しい要求で同じ結果を送らせない）
       if (unknown) holdUnsure(e.matchId);
@@ -1995,6 +2014,7 @@
         if (here) invalidateAdvPreview();
         // 別のタブが、結果の分からなかった保存待ちを取り消した: このタブでも読み直すまでその試合を入力させない
         var newer = parse(ev.newValue);
+        if (newer && (newer.state === 'discarded' || queueIsProblem(newer))) noteQueueTrouble(newer);
         if (newer && newer.state === 'discarded' && newer.unsure && newer.matchId) holdUnsure(newer.matchId);
         var savedByPeer = false;
         if (!ev.newValue) {
