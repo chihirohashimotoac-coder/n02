@@ -2984,3 +2984,85 @@ test('同じ端末に別のログインで入れたこの試合の保存待ち�
   // 入力した点数は欄に残る
   await expect(card(1).locator('input').nth(0)).toHaveValue('1');
 });
+
+// ---- Codex 監査 B-20 ----
+
+/** 総当たり 1 組（n 人）の小さな大会。対戦カードまで作る */
+async function smallEvent(request, rule, n) {
+  await reset(request, { configured: true });
+  await adminCall(request, 'initializeStorage');
+  const auth = await loginSession(request, ORGANIZER);
+  const made = await adminCall(request, 'createEvent', { name: '保存待ちの小さな大会', template: 'robin', groupCount: 1, rule }, auth);
+  expect(made.ok, JSON.stringify(made.error)).toBe(true);
+  const id = made.data.eventId;
+  expect((await adminCall(request, 'addPlayers', { eventId: id, names: Array.from({ length: n }, (_, i) => '選手' + (i + 1)) }, auth)).ok).toBe(true);
+  const st = (await adminCall(request, 'eventDetail', { eventId: id }, auth)).data.stages[0];
+  expect((await adminCall(request, 'autoAssign', { eventId: id, stageId: st.id }, auth)).ok).toBe(true);
+  expect((await adminCall(request, 'generateMatches', { eventId: id, stageId: st.id }, auth)).ok).toBe(true);
+  const detail = (await adminCall(request, 'eventDetail', { eventId: id }, auth)).data;
+  return { id, auth, detail, matches: detail.stages[0].groups[0].matches };
+}
+
+async function openSmall(page, request, s) {
+  await routeAppsScript(page, request);
+  await fakeGoogle(page, request, ORGANIZER);
+  await page.goto(`${ADMIN_PAGE}#e=${s.id}`);
+  await googleLogin(page);
+  await page.getByRole('button', { name: '試合結果', exact: true }).click();
+  await page.getByRole('button', { name: 'すべての状態', exact: true }).click();
+  return (m) => page.locator(`.match-editor[data-match-id="${m.id}"]`);
+}
+
+test('保存待ちの訂正で試合が進行中に戻ると、進行状況の「大会を『終了』にする」は大会を終了にしない', async ({ page, request }) => {
+  const s = await smallEvent(request, { format: 'legs', bestOf: 5 }, 3);
+  const ev = s.detail.event;
+  expect((await adminCall(request, 'updateEventSettings', { eventId: s.id, rev: ev.rev, autoFinish: false }, s.auth)).ok).toBe(true);
+  for (const m of s.matches) expect((await adminCall(request, 'saveMatchResult', { matchId: m.id, rev: m.rev, status: 'final', p1Legs: '3', p2Legs: '0' }, s.auth)).ok).toBe(true);
+  const card = await openSmall(page, request, s);
+  // 訂正（進行中に戻す）の応答を遅らせる
+  await interceptSaves(page, request, async ({ pass }) => {
+    await delay(2500);
+    return pass();
+  });
+  const m0 = s.matches[0];
+  await card(m0).getByRole('button', { name: '訂正' }).click();
+  await card(m0).locator('input').nth(0).fill('1');
+  await card(m0).locator('input').nth(1).fill('0');
+  await card(m0).getByRole('button', { name: '進行中として保存' }).click();
+  await page.getByRole('button', { name: '進行状況' }).click();
+  await page.getByRole('button', { name: '大会を「終了」にする' }).click();
+  await expect(page.locator('#toast')).toContainText('終わっていない段階があるため、大会を「終了」にしていません', { timeout: 15000 });
+  const after = (await adminCall(request, 'eventDetail', { eventId: s.id }, s.auth)).data;
+  expect(after.event.status).not.toBe('finished');
+});
+
+test('セット制: 確定に足りないセット数では保存待ちに入れず、勝者を出さない', async ({ page, request }) => {
+  const s = await smallEvent(request, { format: 'sets', bestOf: 5, setBestOf: 3 }, 2);
+  const card = await openSmall(page, request, s);
+  const seen = await interceptSaves(page, request, async ({ pass }) => pass());
+  const m0 = s.matches[0];
+  await card(m0).locator('input').nth(0).fill('1');
+  await card(m0).locator('input').nth(1).fill('0');
+  await card(m0).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(card(m0).locator('.match-editor__msg')).toHaveText('確定するには、どちらかがちょうど 3 セット必要です');
+  expect(await queueCount(page)).toBe(0);
+  await expect(card(m0).locator('.match-editor__winner')).toHaveCount(0);
+  await delay(1000);
+  expect(seen).toEqual([]);
+});
+
+test('外す直前の取り消しの印だけが端末に残った保存待ちは、保存待ちとして数えない（試合・大会の操作を止めない）', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m0 = sample.groups[3].matches[0];
+  await seedEntry(page, { ...unsureEntry(sample, m0, 'leftover-discard-mark-01'), unsure: false, state: 'discarded', manual: false, tries: 1 });
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ pass }) => pass());
+  const { card } = await openGroupD(page, request, sample);
+  await expect(page.locator('#busy-indicator')).not.toContainText(/保存待ち|保存できていない/);
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('1');
+  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  await waitSaved(page);
+  expect(seen.length).toBe(1);
+  expect(seen[0].requestId).not.toBe('leftover-discard-mark-01');
+});

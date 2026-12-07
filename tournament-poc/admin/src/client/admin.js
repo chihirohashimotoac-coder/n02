@@ -129,17 +129,18 @@
   }
 
   /** サーバーと同じ規則のクライアント側事前チェック（最終判定はサーバー） */
-  function checkResult(status, p1, p2, bestOf) {
+  function checkResult(status, p1, p2, bestOf, unit) {
+    unit = unit || 'Leg'; // セット制ではセット数を同じ規則で確かめる（サーバーと同じ）
     var need = legsToWin(bestOf);
-    if (!/^\d+$/.test(String(p1)) || !/^\d+$/.test(String(p2))) return '取得 Leg 数は 0 以上の整数で入力してください';
+    if (!/^\d+$/.test(String(p1)) || !/^\d+$/.test(String(p2))) return '取得 ' + unit + ' 数は 0 以上の整数で入力してください';
     p1 = Number(p1);
     p2 = Number(p2);
-    if (p1 > need || p2 > need) return 'Best of ' + bestOf + ' では取得 Leg 数は最大 ' + need + ' です';
-    if (status === 'scheduled' && (p1 || p2)) return '未開始にする場合は Leg 数を 0 にしてください';
-    if (status === 'live' && (p1 >= need || p2 >= need)) return 'どちらかが ' + need + ' Leg に達しています。「確定」を押してください';
+    if (p1 > need || p2 > need) return 'Best of ' + bestOf + ' では取得 ' + unit + ' 数は最大 ' + need + ' です';
+    if (status === 'scheduled' && (p1 || p2)) return '未開始にする場合は ' + unit + ' 数を 0 にしてください';
+    if (status === 'live' && (p1 >= need || p2 >= need)) return 'どちらかが ' + need + ' ' + unit + ' に達しています。「確定」を押してください';
     if (status === 'final') {
-      if (p1 === need && p2 === need) return '両者が ' + need + ' Leg になっています';
-      if (p1 !== need && p2 !== need) return '確定するには、どちらかがちょうど ' + need + ' Leg 必要です';
+      if (p1 === need && p2 === need) return '両者が ' + need + ' ' + unit + ' になっています';
+      if (p1 !== need && p2 !== need) return '確定するには、どちらかがちょうど ' + need + ' ' + unit + ' 必要です';
     }
     return '';
   }
@@ -1088,7 +1089,8 @@
           var k = win.localStorage.key(i);
           if (k && k.indexOf(QUEUE_PREFIX) === 0) {
             var e = queueRead(k);
-            if (e && e.id && e.payload && e.matchId && queueHere(e)) out.push(e);
+            // 取り消しの印（外す直前の印）が残った分は保存待ちとして数えない（外す前にタブが閉じた・外せなかった。Codex 監査 B-20）
+            if (e && e.id && e.payload && e.matchId && queueHere(e) && e.state !== 'discarded') out.push(e);
           }
         }
       } catch (err) {
@@ -4464,7 +4466,8 @@
               'data-mut': true,
               text: '大会を「終了」にする',
               onClick: function () {
-                mutate('updateEvent', { eventId: ev.id, rev: ev.rev, name: ev.name, dateLabel: ev.dateLabel, status: 'finished', isPublic: ev.isPublic, isFeatured: ev.isFeatured, notes: ev.notes || '' }, '大会を「終了」にしました。');
+                // requireComplete: 保存待ちの訂正などで終わっていない試合ができていたら、サーバーが終了にしない（Codex 監査 B-20）
+                mutate('updateEvent', { eventId: ev.id, rev: ev.rev, name: ev.name, dateLabel: ev.dateLabel, status: 'finished', isPublic: ev.isPublic, isFeatured: ev.isFeatured, notes: ev.notes || '', requireComplete: true }, '大会を「終了」にしました。');
               },
             }),
           ])
@@ -5071,12 +5074,11 @@
       var msg = el('p', { className: 'match-editor__msg', role: 'status' });
 
       function send(status) {
-        if (!sets) {
-          var problem = fixed ? checkFixed(status, p1.value.trim(), p2.value.trim(), spec.bestOf) : checkResult(status, p1.value.trim(), p2.value.trim(), spec.bestOf);
-          if (problem) {
-            msg.textContent = problem;
-            return;
-          }
+        // セット制もセット数を先に確かめる（確定に足りないセット数を「確定（保存待ち）」・勝者として出さない。Codex 監査 B-20）
+        var problem = fixed ? checkFixed(status, p1.value.trim(), p2.value.trim(), spec.bestOf) : checkResult(status, p1.value.trim(), p2.value.trim(), spec.bestOf, sets ? 'セット' : 'Leg');
+        if (problem) {
+          msg.textContent = problem;
+          return;
         }
         var payload = { matchId: m.id, rev: m.rev, status: status, correction: m.storedStatus === 'final' };
         if (sets) {

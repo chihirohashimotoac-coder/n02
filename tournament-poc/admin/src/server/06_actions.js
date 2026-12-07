@@ -850,6 +850,12 @@ function actionUpdateEvent_(ctx, payload) {
   var before = plain_(event);
   var status = payload.status;
   if (!EVENT_STATUS_LABEL[status]) throw appError_('VALIDATION', '大会の状態が不正です。');
+  // 進行状況の「終了にする」: 押した後（保存待ちの訂正など）に終わっていない試合ができていたら終了にしない（Codex 監査 B-20。
+  // 大会設定からの状態の変更は、従来どおり終わっていなくても選べる）
+  if (payload.requireComplete === true && status === EVENT_STATUS.FINISHED) {
+    var view = buildEventView_(collectEvent_(ctx, eventId), true);
+    if (!view.complete) throw appError_('LOCKED', '終わっていない段階があるため、大会を「終了」にしていません（' + view.completion.reasons.slice(0, 3).join(' / ') + '）。最新の内容を確かめてください。');
+  }
   event.name = cleanText_(payload.name, '大会名', ADMIN_CONFIG.MAX_EVENT_NAME_LENGTH);
   event.date_label = cleanText_(payload.dateLabel, '開催日', ADMIN_CONFIG.MAX_LABEL_LENGTH, { allowEmpty: true });
   event.notes = cleanText_(payload.notes, 'メモ', ADMIN_CONFIG.MAX_NOTE_LENGTH, { allowEmpty: true });

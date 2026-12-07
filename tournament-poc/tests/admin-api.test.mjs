@@ -451,3 +451,16 @@ test('閲覧ページへの反映だけが失敗しても、保存した操作�
   p.admin.context.syncPublication_ = original;
   assert.equal(p.ok('republish', { eventId: d.event.id }).publication.published, true);
 });
+
+test('大会の終了: 進行状況の「終了にする」（requireComplete）は、終わっていない段階があれば終了にしない。大会設定からは従来どおり選べる', () => {
+  const p = ready();
+  const { eventId, detail } = setupEventWithMatches(p);
+  const ev = detail.event;
+  const base = { eventId, rev: ev.rev, name: ev.name, dateLabel: ev.dateLabel, status: 'finished', isPublic: false, isFeatured: false, notes: '' };
+  const res = p.call('updateEvent', { ...base, requireComplete: true });
+  assert.equal(res.error.code, 'LOCKED');
+  assert.match(res.error.message, /終わっていない段階/);
+  assert.equal(p.ok('eventDetail', { eventId }).event.status, ev.status);
+  // 印のない要求（大会設定・古い画面）は従来どおり
+  assert.equal(p.ok('updateEvent', base).detail.event.status, 'finished');
+});
