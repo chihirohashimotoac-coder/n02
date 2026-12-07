@@ -1332,6 +1332,15 @@
         var queued = queueFor(state.detail.event.id).some(function (e) {
           return e.matchId === m.id;
         });
+        // 同じ端末に別のログインで入れたこの試合の保存待ちがある: 2 件目を入れない（中身・持ち主は見せない。Codex 監査 B-19）
+        var me = queueActor();
+        var others = queueAll().some(function (e) {
+          return e.eventId === state.detail.event.id && e.matchId === m.id && e.actor !== me;
+        });
+        if (others) {
+          toast('error', 'この端末に、別のログインで入れたこの試合の保存待ちがあります。そのログインで保存（または取り消し）が済んでから入力してください。');
+          return Promise.resolve(false);
+        }
         var server = null;
         state.detail.stages.some(function (st) {
           return stageSections(st).some(function (sec) {
@@ -1752,6 +1761,7 @@
       var asStaff = queueActor().indexOf('staff:') === 0;
       var partial = 0;
       var failed = 0;
+      var full = 0; // 端末に印を書けず外せなかった（知らせは queueStall が出す）
       var chain = Promise.resolve();
       obsoleteStaffEntries(eventId).forEach(function (e) {
         chain = chain.then(function () {
@@ -1768,6 +1778,17 @@
                   markPartial(cur);
                   return;
                 }
+                // 取り消せた（実行していない）: 別のタブに「保存できた」と取り違えさせないよう、外す前に印を付ける。
+                // 印を書けなければ外さない（Codex 監査 B-19。利用者の取り消しと同じ）
+                if (!res.executed) {
+                  cur.state = 'discarded';
+                  if (!queueSave(cur)) {
+                    full++;
+                    queueStall(cur);
+                    return;
+                  }
+                  noteQueueTrouble(cur);
+                }
                 queueRemove(cur);
               },
               function () {
@@ -1780,7 +1801,7 @@
       return chain.then(function () {
         if (partial) toast('error', '途中まで書き込まれた可能性のある保存が ' + partial + ' 件あります（もう送られません）。「最新に更新」で勝ち上がり・順位などを確かめてから、もう一度「サーバーで確かめて片付ける」を押してください。');
         if (failed) toast('error', failed + ' 件はサーバーで確かめられなかったため、残しています。通信できるときに、もう一度押してください。');
-        if (!partial && !failed) toast('ok', '片付けました。最新の内容を読み直します。');
+        if (!partial && !failed && !full) toast('ok', '片付けました。最新の内容を読み直します。');
         paintQueue();
         wakeWaiters();
         if (state.eventId) loadDetail(state.eventId, true);

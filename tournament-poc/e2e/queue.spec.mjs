@@ -2933,3 +2933,54 @@ test('サーバーが拒んだ保存待ち（結果が分からなかったこ�
   await expect(card(1).locator('.status')).not.toContainText('確定');
   await expect(card(1).locator('.match-editor__winner')).toHaveCount(0);
 });
+
+// ---- Codex 監査 B-19 ----
+
+test('スタッフの保存待ちを片付けて「取り消せた」と返ったら、外す前に取り消しの印を付ける（別のタブに保存できたと取り違えさせない）', async ({ context, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const page = await context.newPage();
+  const entry = { ...unsureEntry(sample, m1, 'staff-cancel-mark-req-01'), actor: 'staff:' + sample.event.id + '#' + 'a'.repeat(32), unsure: false, state: 'queued', manual: false, tries: 0 };
+  await seedEntry(page, entry);
+  await routeAppsScript(page, request);
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.cancel) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, data: { cancelled: true } }), headers: { 'access-control-allow-origin': '*' } });
+    return route.fallback();
+  });
+  await openGroupD(page, request, sample);
+  // 同じ端末の別のタブが受け取る知らせを記録する
+  const peer = await context.newPage();
+  await routeAppsScript(peer, request);
+  await fakeGoogle(peer, request, ORGANIZER);
+  await peer.goto(ADMIN_PAGE);
+  await peer.evaluate(() => {
+    window.__seen = [];
+    window.addEventListener('storage', (ev) => {
+      if (ev.key && ev.key.startsWith('tpoc-q:')) window.__seen.push(ev.newValue ? JSON.parse(ev.newValue).state : null);
+    });
+  });
+  const panel = page.getByRole('alert').filter({ hasText: 'スタッフのログイン（管理パスワード）で残した保存待ち（1 件）' });
+  await panel.getByRole('button', { name: 'サーバーで確かめて片付ける' }).click();
+  await expect(page.locator('#toast')).toContainText('片付けました');
+  await expect.poll(() => peer.evaluate(() => window.__seen)).toEqual(['discarded', null]);
+});
+
+test('同じ端末に別のログインで入れたこの試合の保存待ちがあれば、2 件目を入れない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const other = { v: 1, seq: 1, actor: owner('someone-else@example.org'), eventId: sample.event.id, okMessage: '', message: '', createdAt: Date.now(), id: 'other-account-same-match1', matchId: m1.id, rev: m1.rev, state: 'queued', sides: [m1.p1.id, m1.p2.id], payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1', spec: m1.spec } };
+  await seedEntry(page, other);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ pass }) => pass());
+  const { card } = await openGroupD(page, request, sample);
+  await card(1).locator('input').nth(0).fill('1');
+  await card(1).locator('input').nth(1).fill('3');
+  await card(1).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(page.locator('#toast')).toContainText('別のログインで入れたこの試合の保存待ちがあります');
+  expect(await queueCount(page)).toBe(1);
+  await delay(1500);
+  expect(seen).toEqual([]);
+  // 入力した点数は欄に残る
+  await expect(card(1).locator('input').nth(0)).toHaveValue('1');
+});
