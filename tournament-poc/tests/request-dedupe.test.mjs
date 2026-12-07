@@ -168,129 +168,7 @@ test('版番号で守られた操作は従来どおり: キャッシュが消え
   assert.ok(['CONFLICT', 'ALREADY_FINAL'].includes(again.error.code), again.error.code);
 });
 
-// Codex 監査 B-8: 結果の分からない保存待ちを取り消すときは、同じ requestId で取り消しを問い合わせる。
-// まだ届いていない要求は後から届いても実行しない。実行済みなら実行済みと答える（新しい requestId で入れ直させない）
-test('保存の取り消しの問い合わせ: 届く前なら後の同じ要求を実行せず、実行済みなら executed と答える。保存以外は取り消せない', () => {
-  const p = setupPair();
-  p.ok('initializeStorage');
-  const id = p.ok('createEvent', { name: '取り消し', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }).eventId;
-  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] });
-  const st = p.ok('eventDetail', { eventId: id }).stages[0];
-  p.ok('autoAssign', { eventId: id, stageId: st.id });
-  p.ok('generateMatches', { eventId: id, stageId: st.id });
-  const [m1, m2] = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches;
-  const save = (m) => ({ matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 });
-  // 1) 取り消しが先に届いた: 後から届いた元の要求は実行しない
-  assert.deepEqual(p.ok('saveMatchResult', save(m1), { requestId: 'cancel-first-000001', request: { cancel: true } }), { cancelled: true, partial: false });
-  const late = p.ok('saveMatchResult', save(m1), { requestId: 'cancel-first-000001' });
-  assert.equal(late.cancelled, true);
-  const find = (m) => p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches.find((x) => x.id === m.id);
-  assert.equal(find(m1).status, 'scheduled');
-  // 2) 元の要求が実行済み: 取り消しの問い合わせは executed と答え、何も変えない
-  p.ok('saveMatchResult', save(m2), { requestId: 'cancel-after-000001' });
-  assert.deepEqual(p.ok('saveMatchResult', save(m2), { requestId: 'cancel-after-000001', request: { cancel: true } }), { executed: true });
-  assert.equal(find(m2).status, 'final');
-  // 3) 保存以外の操作は取り消しの問い合わせを受け付けない（実行もしない）
-  const res = p.call('addPlayers', { eventId: id, names: ['選手04'] }, { request: { cancel: true } });
-  assert.equal(res.error.code, 'BAD_REQUEST');
-  assert.equal(p.ok('eventDetail', { eventId: id }).players.length, 3);
-});
-
-test('途中まで書き込んだ保存の取り消しの問い合わせは、何度問い合わせても partial を返す（後から届いた元の要求も実行しない）', () => {
-  const p = setupPair();
-  p.ok('initializeStorage');
-  const id = p.ok('createEvent', { name: '途中の取り消し', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }).eventId;
-  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] });
-  const st = p.ok('eventDetail', { eventId: id }).stages[0];
-  p.ok('autoAssign', { eventId: id, stageId: st.id });
-  p.ok('generateMatches', { eventId: id, stageId: st.id });
-  const m = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches[0];
-  const save = { matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 };
-  // 試合の行は書いたが、履歴の書き込みで止まった（書き込みの目印が残る）
-  p.store.failSheets = ['History'];
-  assert.equal(p.call('saveMatchResult', save, { requestId: 'partial-cancel-000001' }).ok, false);
-  p.store.failSheets = [];
-  assert.deepEqual(p.ok('saveMatchResult', save, { requestId: 'partial-cancel-000001', request: { cancel: true } }), { cancelled: true, partial: true });
-  assert.deepEqual(p.ok('saveMatchResult', save, { requestId: 'partial-cancel-000001', request: { cancel: true } }), { cancelled: true, partial: true });
-  const late = p.ok('saveMatchResult', save, { requestId: 'partial-cancel-000001' });
-  assert.equal(late.cancelled, true);
-  assert.equal(late.partial, true);
-});
-
-// Codex 監査 B-11: 取り消しの印はキャッシュ（消えることがある）でなく、消えない場所に残す
-test('取り消しの問い合わせの印は、キャッシュが消えた後に元の要求が届いても実行させない', () => {
-  const p = setupPair();
-  p.ok('initializeStorage');
-  const id = p.ok('createEvent', { name: '取り消しの印', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }).eventId;
-  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] });
-  const st = p.ok('eventDetail', { eventId: id }).stages[0];
-  p.ok('autoAssign', { eventId: id, stageId: st.id });
-  p.ok('generateMatches', { eventId: id, stageId: st.id });
-  const m = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches[0];
-  const save = { matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 };
-  assert.deepEqual(p.ok('saveMatchResult', { eventId: id }, { requestId: 'cancel-evict-000001', request: { cancel: true } }), { cancelled: true, partial: false });
-  p.clock.advance(ELEVEN_MINUTES);
-  const late = p.ok('saveMatchResult', save, { requestId: 'cancel-evict-000001' });
-  assert.equal(late.cancelled, true);
-  assert.equal(p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches[0].status, 'scheduled');
-  // 問い合わせ直しても同じ答え（取り消し済み）
-  assert.deepEqual(p.ok('saveMatchResult', {}, { requestId: 'cancel-evict-000001', request: { cancel: true } }), { cancelled: true, partial: false });
-});
-
-test('途中まで書いた保存の印は、別の操作が書き込みの目印を片付けた後も取り消しの問い合わせに partial と答える', () => {
-  const p = setupPair();
-  p.ok('initializeStorage');
-  const id = p.ok('createEvent', { name: '途中の印', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }).eventId;
-  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] });
-  const st = p.ok('eventDetail', { eventId: id }).stages[0];
-  p.ok('autoAssign', { eventId: id, stageId: st.id });
-  p.ok('generateMatches', { eventId: id, stageId: st.id });
-  const [m1, m2] = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches;
-  p.store.failSheets = ['History'];
-  assert.equal(p.call('saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: 3, p2Legs: 1 }, { requestId: 'partial-kept-000001' }).ok, false);
-  p.store.failSheets = [];
-  // 関係のない操作（別の試合の保存）が、残っていた書き込みの目印を片付ける
-  p.ok('saveMatchResult', { matchId: m2.id, rev: m2.rev, status: 'final', p1Legs: 3, p2Legs: 0 }, { requestId: 'partial-other-000001' });
-  // 同じ要求の再送は実行しない
-  assert.equal(p.call('saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: 3, p2Legs: 1 }, { requestId: 'partial-kept-000001' }).error.code, 'PARTIAL_WRITE');
-  p.clock.advance(ELEVEN_MINUTES);
-  assert.deepEqual(p.ok('saveMatchResult', {}, { requestId: 'partial-kept-000001', request: { cancel: true } }), { cancelled: true, partial: true });
-});
-
-test('主催者は、使えなくなったスタッフのログインの保存待ちを大会ごとの印で取り消せる。スタッフは他の大会の印を使えない', () => {
-  const p = setupPair();
-  p.ok('initializeStorage');
-  const auth = p.loginAs('organizer@example.org');
-  p.link(auth);
-  const id = p.ok('createEvent', { name: 'スタッフの片付け', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }, { auth }).eventId;
-  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] }, { auth });
-  const st = p.ok('eventDetail', { eventId: id }, { auth }).stages[0];
-  p.ok('autoAssign', { eventId: id, stageId: st.id }, { auth });
-  p.ok('generateMatches', { eventId: id, stageId: st.id }, { auth });
-  const d = p.ok('eventDetail', { eventId: id }, { auth });
-  const [m1, m2] = d.stages[0].groups[0].matches;
-  p.ok('setStaffPassword', { eventId: id, rev: d.event.rev, password: 'Shop-A-2026!' }, { auth });
-  const staff = p.staffLogin(id, 'Shop-A-2026!');
-  p.ok('saveMatchResult', { matchId: m2.id, rev: m2.rev, status: 'final', p1Legs: 3, p2Legs: 0 }, { auth: staff, requestId: 'staff-done-00000001' });
-  // スタッフの要求の答え: 実行済み・まだ届いていない
-  assert.deepEqual(p.ok('saveMatchResult', { eventId: id, staffOf: id }, { auth, requestId: 'staff-done-00000001', request: { cancel: true } }), { executed: true });
-  assert.deepEqual(p.ok('saveMatchResult', { eventId: id, staffOf: id }, { auth, requestId: 'staff-lost-00000001', request: { cancel: true } }), { cancelled: true, partial: false });
-  // 後から届いたスタッフの要求は実行しない
-  const late = p.ok('saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: 3, p2Legs: 1 }, { auth: staff, requestId: 'staff-lost-00000001' });
-  assert.equal(late.cancelled, true);
-  // 主催者自身の印とは分かれている
-  assert.deepEqual(p.ok('saveMatchResult', { eventId: id }, { auth, requestId: 'staff-done-00000001', request: { cancel: true } }), { cancelled: true, partial: false });
-  // 管理できない大会・スタッフのログインでは使えない
-  const other = p.loginAs('someone@example.org');
-  p.link(other);
-  assert.equal(p.call('saveMatchResult', { eventId: id, staffOf: id }, { auth: other, requestId: 'staff-x-0000000001', request: { cancel: true } }).error.code, 'NOT_FOUND');
-  assert.equal(p.call('saveMatchResult', { eventId: id, staffOf: id }, { auth: staff, requestId: 'staff-y-0000000001', request: { cancel: true } }).error.code, 'BAD_REQUEST');
-  // 取り消しの問い合わせ以外では staffOf を使えない（実行する要求の印を他人の印にしない）
-  const res = p.call('saveMatchResult', { matchId: m1.id, rev: m1.rev, status: 'final', p1Legs: 3, p2Legs: 1, staffOf: id }, { auth, requestId: 'staff-z-0000000001' });
-  assert.ok(res.ok ? !res.data.cancelled : true);
-});
-
-// Codex 監査 B-12: 取り消しの印は件数で押し出さない。シートを使わない操作は、前の保存の書き込みの目印を消さない
+// シートを使わない操作は、前の保存の書き込みの目印を消さない（Codex 監査 B-12）
 function robinOne(p, name) {
   p.ok('initializeStorage');
   const id = p.ok('createEvent', { name, template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }).eventId;
@@ -301,28 +179,14 @@ function robinOne(p, name) {
   return { id, matches: p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches };
 }
 
-test('取り消しの印は、後から多くの取り消しがあっても押し出されず、キャッシュが消えた後の元の要求を実行させない', () => {
-  const p = setupPair();
-  const { id, matches } = robinOne(p, '多くの取り消し');
-  const m = matches[0];
-  assert.equal(p.ok('saveMatchResult', { eventId: id }, { requestId: 'cancel-oldest-0000001', request: { cancel: true } }).cancelled, true);
-  for (let i = 0; i < 130; i++) {
-    p.clock.advance(1000);
-    p.ok('saveMatchResult', { eventId: id }, { requestId: 'cancel-many-' + String(i).padStart(8, '0'), request: { cancel: true } });
-  }
-  p.clock.advance(ELEVEN_MINUTES);
-  const late = p.ok('saveMatchResult', { matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 }, { requestId: 'cancel-oldest-0000001' });
-  assert.equal(late.cancelled, true);
-  assert.equal(p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches[0].status, 'scheduled');
-});
-
-test('シートを使わない操作（閲覧ページの URL の設定）は、途中まで書いた保存の目印を消さない（取り消しに partial と答える）', () => {
+test('シートを使わない操作（閲覧ページの URL の設定）は、途中まで書いた保存の目印を消さない（同じ要求の再送は PARTIAL_WRITE）', () => {
   const p = setupPair();
   const { matches } = robinOne(p, '設定と途中の保存');
   const m = matches[0];
+  const save = { matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 };
   p.store.failSheets = ['History'];
-  assert.equal(p.call('saveMatchResult', { matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 }, { requestId: 'partial-settings-0001' }).ok, false);
+  assert.equal(p.call('saveMatchResult', save, { requestId: 'partial-settings-0001' }).ok, false);
   p.store.failSheets = [];
   p.ok('setViewerUrl', { url: 'https://chihirohashimotoac-coder.github.io/n02-tournament-viewer/' });
-  assert.deepEqual(p.ok('saveMatchResult', {}, { requestId: 'partial-settings-0001', request: { cancel: true } }), { cancelled: true, partial: true });
+  assert.equal(p.call('saveMatchResult', save, { requestId: 'partial-settings-0001' }).error.code, 'PARTIAL_WRITE');
 });

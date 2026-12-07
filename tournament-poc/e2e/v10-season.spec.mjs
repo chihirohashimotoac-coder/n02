@@ -2,8 +2,7 @@
 // と、50 人のリーグ（分割した公開データ）の閲覧ページでの表示の計測
 import { test, expect } from '@playwright/test';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
-import { reset, routeAppsScript, expectNoHorizontalOverflow, ADMIN_KEY, fakeGoogle, googleLogin, ORGANIZER, adminCall, loginSession, openTab, ADMIN_ENDPOINT } from './helpers.mjs';
+import { reset, routeAppsScript, expectNoHorizontalOverflow, ADMIN_KEY, fakeGoogle, googleLogin, ORGANIZER, adminCall, loginSession, openTab } from './helpers.mjs';
 
 const ADMIN_PAGE = '/pages/admin/index.html';
 let initSeq = 0;
@@ -178,48 +177,6 @@ test('主催者: 次期を作った後に前期の結果を訂正すると、次
   await expect(page.getByText('2 人の所属を反映しました。')).toBeVisible();
   await expect(page.locator('#season-drift')).toHaveCount(0);
   await expect(page.getByText(/照合 .*選手0[45] .*を反映（1 期目の結果の訂正）/)).toBeVisible();
-});
-
-test('次期の照合の自動の送り直しの前に、前期に保存待ちが入ったら送らない（混雑の後の送り直しでも、保存待ちを前提にしない）', async ({ page, request }) => {
-  await start(page, request);
-  const auth = await loginSession(request, ORGANIZER);
-  const e1 = (await adminCall(request, 'createSeasonLeague', { name: '送り直しリーグ', thresholds: [8], rule: { format: 'legs', bestOf: 5 } }, auth)).data.eventId;
-  await adminCall(request, 'importPlayers', { eventId: e1, players: Array.from({ length: 8 }, (_, i) => ({ name: '選手0' + (i + 1) })) });
-  let d = (await adminCall(request, 'eventDetail', { eventId: e1 })).data;
-  await adminCall(request, 'autoAssign', { eventId: e1, stageId: d.stages[0].id });
-  await adminCall(request, 'generateMatches', { eventId: e1, stageId: d.stages[0].id });
-  await playLeague(request, e1);
-  const pv = (await adminCall(request, 'previewNextSeason', { eventId: e1 })).data;
-  const e2 = (await adminCall(request, 'confirmNextSeason', { eventId: e1, planVersion: pv.planVersion })).data.eventId;
-  d = (await adminCall(request, 'eventDetail', { eventId: e1 })).data;
-  const m = d.stages[0].groups[0].matches.find((x) => [x.p1.name, x.p2.name].sort().join() === '選手04,選手05');
-  const p4First = m.p1.name === '選手04';
-  await adminCall(request, 'saveMatchResult', { matchId: m.id, rev: m.rev, status: 'final', correction: true, p1Legs: p4First ? 0 : 3, p2Legs: p4First ? 3 : 0 });
-  const m2 = (await adminCall(request, 'eventDetail', { eventId: e1 })).data.stages[0].groups[0].matches.find((x) => x.id === m.id);
-  // 前期の保存待ち（別のタブで入れて、前期の大会を離れたもの）
-  const owner = 'g#' + createHash('md5').update('tpoc-queue-owner\n' + 'sub-' + ORGANIZER, 'utf8').digest('hex');
-  const parked = { v: 1, seq: 1, id: 'parked-prev-season-0001', actor: owner, eventId: e1, matchId: m.id, rev: m2.rev, state: 'queued', okMessage: '', tries: 0, message: '', createdAt: Date.now(), payload: { matchId: m.id, rev: m2.rev, status: 'final', correction: true, p1Legs: 3, p2Legs: 0 } };
-  const calls = [];
-  await page.route(ADMIN_ENDPOINT, async (route) => {
-    const body = JSON.parse(route.request().postData() || '{}');
-    if (body.action !== 'reconcileNextSeason') return route.fallback();
-    calls.push(body.requestId);
-    // 1 回目は混雑。送り直しを待つ間に、前期の保存待ちが端末に入る
-    await page.evaluate((e) => localStorage.setItem('tpoc-q:' + e.id, JSON.stringify(e)), parked);
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: false, error: { code: 'BUSY', message: '混み合っています。' } }), headers: { 'access-control-allow-origin': '*' } });
-  });
-  await page.goto(`${ADMIN_PAGE}#e=${e2}`);
-  await openTab(page, '期・昇降格');
-  const drift = page.locator('#season-drift');
-  await expect(drift).toContainText('前期の結果が、この期を作った後に変わりました');
-  await drift.getByLabel('選手05 を反映する').check();
-  await drift.getByPlaceholder('理由（必須）').fill('1 期目の結果の訂正');
-  await drift.getByRole('button', { name: 'チェックした選手の所属を反映' }).click();
-  await expect(page.locator('#toast')).toContainText('送るのを止めました');
-  await page.waitForTimeout(2000);
-  expect(calls.length).toBe(1);
-  const plan = (await adminCall(request, 'eventDetail', { eventId: e2 })).data;
-  expect(JSON.stringify(plan)).not.toContain('1 期目の結果の訂正');
 });
 
 test('次期の作成が途中で止まった（監査 PR-06）: 画面に跡と片づける内容を示し、もう一度確定すると同じ大会 ID で作り直す', async ({ page, request }) => {

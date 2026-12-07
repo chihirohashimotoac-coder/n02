@@ -161,7 +161,7 @@ function handleAdminRequest_(request, startedAt) {
       throw appError_('AUTH_REQUIRED', 'Google でログインするか、管理パスワードを入力してください。');
     }
     var payload = request.payload && typeof request.payload === 'object' && !Array.isArray(request.payload) ? request.payload : {};
-    var data = spec.mutating ? runMutation_(user, action, spec, payload, request.requestId, request.auth, request.respond, request.cancel === true) : runQuery_(user, spec, payload, shared);
+    var data = spec.mutating ? runMutation_(user, action, spec, payload, request.requestId, request.auth, request.respond) : runQuery_(user, spec, payload, shared);
     return { ok: true, data: data, elapsedMs: Date.now() - startedAt };
   } catch (err) {
     return errorResponse_(err, startedAt);
@@ -300,25 +300,15 @@ function deltaBase_(respond, action) {
   return typeof respond.delta === 'string' && /^[0-9a-f]{32}$/.test(respond.delta) ? respond.delta : '';
 }
 
-function runMutation_(user, action, spec, payload, requestId, auth, respond, cancel) {
+function runMutation_(user, action, spec, payload, requestId, auth, respond) {
   if (typeof requestId !== 'string' || !REQUEST_ID_PATTERN_.test(requestId)) {
     throw appError_('BAD_REQUEST', 'requestId がありません。画面を再読み込みしてください。');
   }
-  if (cancel && !DELTA_ACTIONS_[action]) throw appError_('BAD_REQUEST', 'この操作は取り消せません。');
-  var principal = user.principal || user.label;
-  // Codex 監査 B-11: スタッフのログインが使えなくなった（管理パスワードを外した）後に端末に残った、スタッフの保存待ちの取り消し。
-  // その大会を管理できる人（主催者・共同主催者・管理者）だけが、スタッフの重複防止の印（大会ごと）で問い合わせられる
-  if (cancel && payload.staffOf !== undefined) {
-    var staffEvent = requireId_(payload.staffOf, '大会');
-    authorizeEventPayload_(contextFor_(user, null), { eventId: staffEvent });
-    if (user.kind === 'staff') throw appError_('BAD_REQUEST', 'スタッフのログインでは、自分の保存待ちだけを取り消せます。');
-    principal = 'staff:' + staffEvent;
-  }
   var cache = CacheService.getScriptCache();
   // 別の利用者の requestId と衝突しないよう、利用者ごとに分ける（Google は sub ごと。メールアドレスは変わりうる）
-  var dedupeKey = 'req:' + sha256Hex_(principal + ':' + requestId);
+  var dedupeKey = 'req:' + sha256Hex_((user.principal || user.label) + ':' + requestId);
   var done = cache.get(dedupeKey);
-  if (done) return cancel ? settledResult_(done) : duplicateResult_(done);
+  if (done) return duplicateResult_(done);
 
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(ADMIN_CONFIG.LOCK_WAIT_MS)) {
@@ -327,27 +317,13 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond, can
   try {
     // ロック待ちの間に同じ requestId の処理が終わっていることがあるので、もう一度確認する
     done = cache.get(dedupeKey);
-    if (done) return cancel ? settledResult_(done) : duplicateResult_(done);
+    if (done) return duplicateResult_(done);
     var props = PropertiesService.getScriptProperties();
     var journal = readWriteJournal_();
     var sameJournal = !!(journal && journal.key === dedupeKey);
     var partialWrite = function () {
       return appError_('PARTIAL_WRITE', '前回の保存が途中で止まった可能性があります。画面を再読み込みして内容を確認してから、必要ならもう一度操作してください。');
     };
-    // Codex 監査 B-8・B-11: 結果の分からない保存待ちの取り消し。まだ実行していない要求に「取り消し済み」の印を置き、
-    // 後から届いた同じ requestId の要求を実行しない（重複の扱い）。途中まで書いた要求も二度と実行しない。
-    // 印はキャッシュ（消えることがある）でなくスクリプト プロパティに残す（requestOutcome_）
-    if (DELTA_ACTIONS_[action]) {
-      var outcome = requestOutcome_(props, dedupeKey);
-      var partialBefore = sameJournal || !!(outcome && outcome.p);
-      if (cancel) {
-        if (!outcome || !outcome.c) saveRequestOutcome_(props, dedupeKey, { c: 1, p: partialBefore ? 1 : 0 });
-        cache.put(dedupeKey, JSON.stringify({ cancelled: true, partial: partialBefore }), ADMIN_CONFIG.REQUEST_DEDUPE_TTL_SEC);
-        return { cancelled: true, partial: partialBefore };
-      }
-      if (outcome && outcome.c) return { cancelled: true, partial: !!outcome.p, duplicate: true };
-      if (partialBefore) throw partialWrite();
-    }
     var markKind = spec.needsStorage === false ? '' : DURABLE_DEDUPE_ACTIONS_[action] || '';
     var wroteJournal = false;
     // 同じ操作の再送: 前回の書き込みが途中で止まっている可能性があるので、もう一度は実行しない
@@ -362,8 +338,6 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond, can
       if (journal && !sameJournal) {
         // 別の操作の書き込みが途中で止まっていた: 記録だけ残して先へ進む（管理者が履歴で確認できる）
         recordHistory_(ctx, 'storage.incompleteWrite', 'Storage', '', journal.eventId || '', null, { action: journal.action, at: journal.at, actor: journal.actor });
-        // 取り消せる保存（試合結果）は、目印を消した後も「途中まで書いた」ことを取り消しの問い合わせに答えられるよう残す（Codex 監査 B-11）
-        if (DELTA_ACTIONS_[journal.action] && journal.key) saveRequestOutcome_(props, journal.key, { p: 1 });
         props.deleteProperty(WRITE_JOURNAL_KEY_);
       }
       // ログインの確認と権限の確認は、ロックの中で最新のデータに対してやり直す（パスワード変更・主催者の付け替えと同時に操作された場合に備える）
@@ -453,54 +427,6 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond, can
   } finally {
     lock.releaseLock();
   }
-}
-
-/**
- * 試合結果の保存の要求ごとの記録（スクリプト プロパティ。要求ごとに 1 つ: RO:<要求の印> → { c: 取り消した, p: 途中まで書いた, t: 時刻 }）。
- * キャッシュは消えることがあるので、取り消し・途中まで書いた印はここに残す。実行できた保存は残さない（キャッシュの memo だけ）。
- * 件数では消さない（新しい印で古い印を押し出さない）。書くときに REQUEST_OUTCOME_TTL_MS_ を過ぎた印だけを消す。
- * shortcut: 30 日より後に届いた元の要求は版（rev）の照合だけが守る（送信は数分で打ち切られ、取り消した保存待ちは端末から消えるので届かない）。
- * プロパティの合計は 500KB まで（1 件 約 60 バイト）。取り消しはまれな操作なので足りる。足りなくなったら、シートに分ける
- */
-var REQUEST_OUTCOME_PREFIX_ = 'RO:';
-var REQUEST_OUTCOME_TTL_MS_ = 30 * 24 * 3600 * 1000;
-
-function parseOutcome_(v) {
-  try {
-    var o = JSON.parse(v || 'null');
-    return o && typeof o === 'object' ? o : null;
-  } catch (e) {
-    return null;
-  }
-}
-
-function requestOutcome_(props, dedupeKey) {
-  return parseOutcome_(props.getProperty(REQUEST_OUTCOME_PREFIX_ + requestMark_(dedupeKey)));
-}
-
-function saveRequestOutcome_(props, dedupeKey, rec) {
-  var now = Date.now();
-  var key = REQUEST_OUTCOME_PREFIX_ + requestMark_(dedupeKey);
-  var all = props.getProperties();
-  Object.keys(all).forEach(function (k) {
-    if (k.indexOf(REQUEST_OUTCOME_PREFIX_) !== 0 || k === key) return;
-    var o = parseOutcome_(all[k]);
-    if (!o || now - Number(o.t || 0) >= REQUEST_OUTCOME_TTL_MS_) props.deleteProperty(k);
-  });
-  var prev = parseOutcome_(all[key]) || {};
-  props.setProperty(key, JSON.stringify({ c: rec.c || prev.c || 0, p: rec.p || prev.p || 0, t: now }));
-}
-
-/** 取り消しの問い合わせへの答え: 同じ requestId の要求は実行済み（executed）か、前に取り消した（cancelled）か */
-function settledResult_(stored) {
-  var memo = {};
-  try {
-    memo = JSON.parse(stored) || {};
-  } catch (e) {
-    memo = {};
-  }
-  // 途中まで書いた要求の取り消しは、何度問い合わせても partial を返す（Codex 監査 B-10）
-  return memo.cancelled ? { cancelled: true, partial: memo.partial === true } : { executed: true };
 }
 
 function duplicateResult_(stored) {

@@ -69,8 +69,7 @@ function actionBootstrap_(ctx) {
   return {
     appVersion: ADMIN_CONFIG.APP_VERSION,
     // link: { available, pending }（Google ログインのみ）。available > 0 なら画面が linkAccount を呼ぶ
-    // queueOwner: 保存待ちの持ち主の印（Google のみ。この版より前のログインを続けている画面が受け取る）
-    role: { kind: user.kind, isPlatformAdmin: user.isPlatformAdmin, email: user.email, eventId: user.eventId, link: link, queueOwner: user.kind === 'google' ? queueOwner_(user.sub) : '' },
+    role: { kind: user.kind, isPlatformAdmin: user.isPlatformAdmin, email: user.email, eventId: user.eventId, link: link },
     googleLoginReady: !!googleClientId_(),
     storage: storage,
     events: events,
@@ -779,8 +778,7 @@ function queueOwner_(sub) {
 function actionStaffLogin_(ctx, payload) {
   var event = verifyStaffPassword_(ctx, payload.eventId, payload.password);
   var issued = issueSession_({ kind: 'staff', eventId: event.event_id, passStamp: staffPassStamp_(event) });
-  // owner: 運営画面の保存待ちの持ち主の印。管理パスワードを変えると（塩が変わり）変わる。パスワード・塩そのものは含まない
-  return { session: issued.session, expiresAt: issued.expiresAt, eventId: event.event_id, owner: md5Hex_('tpoc-queue-staff\n' + staffPassStamp_(event)) };
+  return { session: issued.session, expiresAt: issued.expiresAt, eventId: event.event_id };
 }
 
 function actionLogout_(ctx, payload) {

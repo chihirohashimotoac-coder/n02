@@ -182,15 +182,11 @@ textarea.input { min-height: 110px; }
 .toast--unconfirmed .btn--ghost { background: transparent; color: #fff; border-color: rgba(255,255,255,.7); }
 .busy-indicator { position: fixed; top: 10px; right: 10px; padding: 4px 10px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 13px; display: none; z-index: 11; }
 body.is-busy .busy-indicator { display: block; }
-/* 試合結果の保存キュー: 保存待ちの件数（正常なときは件数だけ）と、保存できていない結果 */
-body.has-queue .busy-indicator { display: block; }
-.busy-indicator--warn { background: var(--danger); }
-.status--queued { background: var(--surface-2); color: var(--ink); border: 1px dashed var(--line); }
-.status--queue-problem { background: var(--danger); color: #fff; border-color: var(--danger); }
-.match-editor--queued { opacity: .92; }
-.match-editor__queue-box { display: grid; gap: 6px; padding: 8px 10px; border-radius: 8px; background: var(--check-bg); }
-.match-editor__queue-box p { margin: 0; }
-.match-editor__queue-box .btn-row { margin: 0; flex-wrap: wrap; }
+/* 試合結果の保存待ち（保存できるまで、その試合は入力させない） */
+.queue-box { display: grid; gap: 6px; padding: 8px 10px; border-radius: 8px; background: var(--check-bg); }
+.queue-box p { margin: 0; }
+.queue-box .btn-row { margin: 0; flex-wrap: wrap; }
+.queue-box--attention { border: 1px solid var(--danger); }
 
 /* スマートフォン: 選手ごとに「名前 … Leg 入力」の 1 行にする */
 @media (max-width: 560px) {
@@ -330,6 +326,7 @@ h4 { margin: 8px 0 4px; font-size: 15px; }
 .save-extra:empty { display: none; }
 .save-extra p { margin: 0; }
 .badge--draft { background: var(--live-bg); color: var(--live); }
+.badge--error { background: var(--danger); color: #fff; }
 .busy-indicator:empty { display: none !important; }
 
 .details > summary { cursor: pointer; padding: 10px 0; font-size: 14px; font-weight: 600; color: var(--ink-2); }
