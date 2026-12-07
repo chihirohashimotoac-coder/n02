@@ -647,7 +647,9 @@
       var moved = viewKey() !== sentFrom;
       if (data && data.cancelled) {
         // 前に取り消した要求の送り直し（サーバーは実行していない）。保存できたと知らせない（Codex 監査 B-11・B-12）
-        toast('error', (data.partial ? 'この保存は取り消し済みです（途中まで書き込まれた可能性があります）。勝ち上がり・順位などの内容を確かめてください。' : 'この保存は取り消し済みのため、実行されていません。') + (moved ? '（前の画面の操作）' : ''));
+        // サーバーの実行の記録は 10 分のキャッシュだけ: 取り消しより前に実行されていたかは言い切らない（読み直した内容で確かめる。Codex 監査 B-15）
+        toast('error', (data.partial ? 'この保存は取り消し済みです（途中まで書き込まれた可能性があります）。勝ち上がり・順位などの内容を確かめてください。' : 'この保存は取り消し済みです（この送り直しは実行していません。取り消しより前に実行されていたかは、読み直した内容で確かめてください）。') + (moved ? '（前の画面の操作）' : ''));
+        queueSavedEpoch++; // 送る前に始めた読み込みを使い回さない
         if (!moved) reloadCurrent();
         return null;
       }
@@ -737,9 +739,10 @@
         close();
         if (res.executed) toast('ok', 'この保存はサーバーで実行されていました。最新の内容を読み直します。');
         else if (res.partial) toast('error', '取り消しました。保存が途中まで書き込まれた可能性があります。勝ち上がり・順位などの内容を確かめてください。');
-        else toast('ok', '取り消しました（この保存はこの後も実行されません）。最新の内容を読み直します。');
+        else toast('ok', '取り消しました（この保存はこの後も実行されません。前に実行されていたかは、読み直した内容で確かめてください）。最新の内容を読み直します。');
         // 実行済み・途中まで書いた: 問い合わせより前に始めた読み込み（保存より前の内容かもしれない）を使い回さない（Codex 監査 B-14）
-        if (res.executed || res.partial) queueSavedEpoch++;
+        // 取り消せた（cancelled）ときも: 実行の記録が消えた後の問い合わせは、実行済みの保存にも取り消し済みと答えうる（Codex 監査 B-15）
+        queueSavedEpoch++;
         // 問い合わせた画面・ログインのままなら後ろで読み直す（入力中の欄を消さない。別の大会へ移っていたら読み直さない。Codex 監査 B-13）
         if (viewKey() === sentFrom && principalKey() === sentBy && state.eventId) loadDetail(state.eventId, true);
         else renderBackground();
@@ -1347,6 +1350,7 @@
         eventId: eventId,
         matchId: m.id,
         rev: payload.rev,
+        sides: [m.p1 ? m.p1.id : '', m.p2 ? m.p2.id : ''], // 入力したときの対戦者（「入力し直す」で勝者・点数を別の選手に付けない）
         payload: payload,
         okMessage: typeof okMessage === 'string' ? okMessage : '',
         state: 'queued',
@@ -1476,8 +1480,9 @@
       all.some(function (e) {
         if (!state.eventId || e.eventId !== state.eventId || queueIsProblem(e)) return false;
         if (e.nextAt && e.nextAt > now) {
-          wait = wait ? Math.min(wait, e.nextAt - now) : e.nextAt - now;
-          return false;
+          // 待ち時間中の保存待ち（準決勝の訂正など）より後の分を先に送らない（決勝が古い対戦者のまま保存される。Codex 監査 B-15）
+          wait = e.nextAt - now;
+          return true;
         }
         if (!authFor(e)) return false;
         pick = e;
@@ -1644,6 +1649,11 @@
         // ログインが切れた（結果が分からなかった後の送り直しも）: 結果が分からない印と requestId は残して、ログインし直してもらう（Codex 監査 B-14）
         e.state = 'retry';
         e.message = 'ログインし直すと保存を再開します。';
+        // 管理用の設定がない: 同じログインのまま送り直し続けない（設定を直してから「もう一度送る」。Codex 監査 B-15）
+        if ((AUTH_ERRORS[code] ? code : cause) === 'AUTH_NOT_CONFIGURED') {
+          e.manual = true;
+          e.message = 'サーバーの管理用の設定がないため送れませんでした。設定を直してから、もう一度送ってください。';
+        }
         // 送ったログインが今の画面のログインのときだけ、ログアウトの扱いにする
         if (queueActor() === e.actor) handleError(AUTH_ERRORS[code] ? err : err.cause);
       } else if (code === 'BUSY' || code === 'INTERNAL' || code === 'STORAGE_UNAVAILABLE') {
@@ -1883,12 +1893,15 @@
             });
           });
         }
+        // 対戦者が変わった（前の試合の訂正など）: 勝者・点数は枠（1 番目・2 番目）で入れるので戻さない（Codex 監査 B-15）。
+        // 対戦者の記録がない保存待ち（以前の版）は、試合の版が同じときだけ対戦者も同じとみなす
+        var sidesChanged = !!now && (e.sides ? e.sides[0] !== (now.p1 ? now.p1.id : '') || e.sides[1] !== (now.p2 ? now.p2.id : '') : e.rev !== now.rev && !!e.payload.resultType);
         // 特殊な結果（種類・勝者・理由）は形式が変わっても欄に戻す（その時点の Leg 数だけは欄が戻さず知らせる。Codex 監査 B-14）
-        if (!now || (!e.payload.resultType && (e.payload.spec ? !sameSpec(e.payload.spec, now.spec) : e.rev !== now.rev))) {
+        if (!now || sidesChanged || (!e.payload.resultType && (e.payload.spec ? !sameSpec(e.payload.spec, now.spec) : e.rev !== now.rev))) {
           keepInput = false;
           var q = e.payload;
           var was = q.resultType ? '特殊な結果（' + (q.winnerSide === 2 ? '勝者は 2 番目の選手' : '勝者は 1 番目の選手') + '・理由「' + (q.note || '') + '」）' : q.p1Sets !== undefined ? q.p1Sets + ' - ' + q.p2Sets + ' Sets' : q.p1Legs + ' - ' + q.p2Legs + ' Legs';
-          toast('error', (e.payload.spec ? '入力した後にこの試合の形式（Best of など）が変わったため' : '入力した後にこの試合が別の画面で変わったため') + '、入力欄には戻していません。今の内容を確かめて入力し直してください。' + (was ? '（入力していた結果: ' + was + '）' : ''));
+          toast('error', (sidesChanged ? '入力した後にこの試合の対戦者が変わったため' : e.payload.spec ? '入力した後にこの試合の形式（Best of など）が変わったため' : '入力した後にこの試合が別の画面で変わったため') + '、入力欄には戻していません。今の内容を確かめて入力し直してください。' + (was ? '（入力していた結果: ' + was + '）' : ''));
         }
       }
       if (keepInput) {
@@ -1920,12 +1933,18 @@
       });
     }
     function queueResendNow(e) {
-      if (!queueStillThere(e)) return render(); // 別のタブで取り消された・保存済み
+      // ロックを待つ間に別の画面へ移ったかもしれない: その画面の入力中の欄を消さない（Codex 監査 B-15）
+      if (!queueStillThere(e)) return renderBackground(); // 別のタブで取り消された・保存済み
       e = queueRead(QUEUE_PREFIX + e.id); // 端末の今の内容（結果が分からなかった印 unsure を落とさない）
+      if (e.actor !== queueActor()) {
+        toast('error', '入力した人のログインが変わったため、送っていません。入力した人でログインしてから操作してください。');
+        paintQueue();
+        return renderBackground();
+      }
       // 別のタブがもう送り始めた（manual でない）: 古いボタンで状態を書き換えない（送っている最中を「保存待ち」に戻さない）
       if (!(e.state === 'retry' || e.state === 'unconfirmed') || !(e.manual || queueStalled[e.id])) {
         paintQueue();
-        return render();
+        return renderBackground();
       }
       e.manual = false;
       e.tries = 0;
@@ -1933,7 +1952,7 @@
       e.state = e.state === 'unconfirmed' ? 'unconfirmed' : 'queued';
       queueSave(e);
       pumpQueue();
-      render();
+      renderBackground();
     }
 
     if (queueStore) {
@@ -6341,6 +6360,12 @@
       var server = standings.map(function (r) {
         return r.playerId;
       });
+      // 元にした順位: 並びだけでなく順位と同順位も（並びが同じでも、別の同順位を決める順番として使わない。Codex 監査 B-15）
+      var baseKey = standings
+        .map(function (r) {
+          return r.playerId + '@' + r.rank + (r.tied ? 't' : '');
+        })
+        .join(',');
       var order = server.slice();
       var scope = g ? { groupId: g.id } : {};
       // 並べ替えた順番は保存するまで画面の記憶に残す（別のタブの保存などの描き直しで消さない。Codex 監査 B-10）。
@@ -6350,10 +6375,10 @@
       var dr = drafts[key];
       if (dr && dr.actor !== draftOwner()) dr = null;
       var stale = null;
-      if (dr && dr.base === server.join(',')) order = dr.order.slice();
+      if (dr && dr.base === baseKey) order = dr.order.slice();
       else if (dr) stale = dr;
       var remember = function () {
-        drafts[key] = { actor: draftOwner(), base: server.join(','), order: order.slice() };
+        drafts[key] = { actor: draftOwner(), base: baseKey, order: order.slice() };
       };
       var box = el('div', { className: 'stack stack--tight manual-order' });
       var draw = function () {
