@@ -159,6 +159,23 @@
     return '';
   }
 
+  /** セット制の取得 Leg 数（合計・任意）がセット数と合うか（サーバーの evaluateMatchInput_ と同じ規則。両方入力したときだけ確かめる） */
+  function checkSetLegs(status, s1, s2, l1, l2, setBestOf) {
+    if (l1 === '' || l2 === '') return '';
+    if (!/^\d+$/.test(String(l1)) || !/^\d+$/.test(String(l2))) return '取得 Leg 数は 0 以上の整数で入力してください';
+    s1 = Number(s1);
+    s2 = Number(s2);
+    l1 = Number(l1);
+    l2 = Number(l2);
+    if (status === 'scheduled') return l1 === 0 && l2 === 0 ? '' : '未開始の試合に Leg 数が入力されています';
+    var need = legsToWin(setBestOf);
+    var extra = status === 'live' ? need - 1 : 0; // 進行中のセットで取った Leg
+    var fits = function (legs, won, lost) {
+      return legs >= won * need && legs <= won * need + lost * (need - 1) + extra;
+    };
+    return fits(l1, s1, s2) && fits(l2, s2, s1) ? '' : '取得 Leg 数がセット数と合いません（各セットは先に ' + need + ' Leg）';
+  }
+
   /**
    * 対戦形式の入力欄（Leg 制 / セット制、Best of、1 セットの Best of、暫定ルール）。
    * 戻り値 { node, value(), raw(), setFixedAllowed(ok), valid() }。value() はサーバーの rule 入力形式
@@ -1718,9 +1735,9 @@
       }
       if (!queueSave(e)) queueStall(e);
       if (queueIsProblem(e)) noteQueueTrouble(e);
-      if (e.state === 'conflict' || e.state === 'failed') {
-        if (state.detail && state.detail.event.id === e.eventId) loadDetail(e.eventId, true);
-      } else queueRepaint(e.eventId);
+      // 拒まれた結果を、読み直しを待つ間も勝者として出さない: 先に描き直す（Codex 監査 B-21）
+      queueRepaint(e.eventId);
+      if ((e.state === 'conflict' || e.state === 'failed') && state.detail && state.detail.event.id === e.eventId) loadDetail(e.eventId, true);
     }
 
     /**
@@ -1966,7 +1983,10 @@
         if (!now || sidesChanged || (!e.payload.resultType && (e.payload.spec ? !sameSpec(e.payload.spec, now.spec) : e.rev !== now.rev))) {
           keepInput = false;
           var q = e.payload;
-          var was = q.resultType ? '特殊な結果（' + (q.winnerSide === 2 ? '勝者は 2 番目の選手' : '勝者は 1 番目の選手') + '・理由「' + (q.note || '') + '」）' : q.p1Sets !== undefined ? q.p1Sets + ' - ' + q.p2Sets + ' Sets' : q.p1Legs + ' - ' + q.p2Legs + ' Legs';
+          var legsWas = q.p1Legs !== undefined && q.p1Legs !== null && q.p1Legs !== '' ? q.p1Legs + ' - ' + q.p2Legs + ' Legs' : '';
+          var was = q.resultType ? '特殊な結果（' + (q.winnerSide === 2 ? '勝者は 2 番目の選手' : '勝者は 1 番目の選手') + '・理由「' + (q.note || '') + '」' + (legsWas ? '・' + legsWas : '') + '）' : q.p1Sets !== undefined ? q.p1Sets + ' - ' + q.p2Sets + ' Sets' + (legsWas ? '（' + legsWas + '）' : '') : legsWas;
+          // 知らせ（消える）だけでなく、閉じるまで残る「戻せなかった入力」にも出す（Leg 数を含めて。Codex 監査 B-21）
+          if (was) (state.lostInput[e.matchId] = state.lostInput[e.matchId] || []).push({ actor: draftOwner(), eventId: e.eventId, name: '入力していた結果', value: was });
           toast('error', (sidesChanged ? '入力した後にこの試合の対戦者が変わったため' : e.payload.spec ? '入力した後にこの試合の形式（Best of など）が変わったため' : '入力した後にこの試合が別の画面で変わったため') + '、入力欄には戻していません。今の内容を確かめて入力し直してください。' + (was ? '（入力していた結果: ' + was + '）' : ''));
         }
       }
@@ -4701,7 +4721,7 @@
           if (checkFixed('final', dr.p1.trim(), dr.p2.trim(), spec.bestOf)) return;
           out.push({ m: m, result: { matchId: m.id, rev: m.rev, p1Legs: dr.p1.trim(), p2Legs: dr.p2.trim(), spec: m.spec ? sentSpec(m) : undefined } });
         } else if (spec.format === 'sets') {
-          if (checkResult('final', dr.p1.trim(), dr.p2.trim(), spec.bestOf)) return;
+          if (checkResult('final', dr.p1.trim(), dr.p2.trim(), spec.bestOf) || checkSetLegs('final', dr.p1.trim(), dr.p2.trim(), (dr.l1 || '').trim(), (dr.l2 || '').trim(), spec.setBestOf)) return;
           out.push({ m: m, result: { matchId: m.id, rev: m.rev, p1Sets: dr.p1.trim(), p2Sets: dr.p2.trim(), p1Legs: dr.l1.trim(), p2Legs: dr.l2.trim(), spec: m.spec ? sentSpec(m) : undefined } });
         } else {
           if (checkResult('final', dr.p1.trim(), dr.p2.trim(), spec.bestOf)) return;
@@ -5080,6 +5100,8 @@
       function send(status) {
         // セット制もセット数を先に確かめる（確定に足りないセット数を「確定（保存待ち）」・勝者として出さない。Codex 監査 B-20）
         var problem = fixed ? checkFixed(status, p1.value.trim(), p2.value.trim(), spec.bestOf) : checkResult(status, p1.value.trim(), p2.value.trim(), spec.bestOf, sets ? 'セット' : 'Leg');
+        // セット制の Leg 合計がセット数と合わない結果も、保存待ちに入れない（勝者として出さない。Codex 監査 B-21）
+        if (!problem && sets) problem = checkSetLegs(status, p1.value.trim(), p2.value.trim(), l1.value.trim(), l2.value.trim(), spec.setBestOf);
         if (problem) {
           msg.textContent = problem;
           return;
