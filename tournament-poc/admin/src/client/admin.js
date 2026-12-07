@@ -130,17 +130,20 @@
 
   /** サーバーと同じ規則のクライアント側事前チェック（最終判定はサーバー） */
   function checkResult(status, p1, p2, bestOf, unit) {
-    unit = unit || 'Leg'; // セット制ではセット数を同じ規則で確かめる（サーバーと同じ）
+    // セット制ではセット数を同じ規則で確かめる（サーバーと同じ）
+    var sets = unit === 'セット';
+    var count = sets ? 'セット数' : 'Leg 数';
+    var u = sets ? ' セット' : ' Leg ';
     var need = legsToWin(bestOf);
-    if (!/^\d+$/.test(String(p1)) || !/^\d+$/.test(String(p2))) return '取得 ' + unit + ' 数は 0 以上の整数で入力してください';
+    if (!/^\d+$/.test(String(p1)) || !/^\d+$/.test(String(p2))) return '取得' + (sets ? '' : ' ') + count + 'は 0 以上の整数で入力してください';
     p1 = Number(p1);
     p2 = Number(p2);
-    if (p1 > need || p2 > need) return 'Best of ' + bestOf + ' では取得 ' + unit + ' 数は最大 ' + need + ' です';
-    if (status === 'scheduled' && (p1 || p2)) return '未開始にする場合は ' + unit + ' 数を 0 にしてください';
-    if (status === 'live' && (p1 >= need || p2 >= need)) return 'どちらかが ' + need + ' ' + unit + ' に達しています。「確定」を押してください';
+    if (p1 > need || p2 > need) return 'Best of ' + bestOf + ' では取得' + (sets ? '' : ' ') + count + 'は最大 ' + need + ' です';
+    if (status === 'scheduled' && (p1 || p2)) return '未開始にする場合は ' + count + 'を 0 にしてください';
+    if (status === 'live' && (p1 >= need || p2 >= need)) return 'どちらかが ' + need + u + 'に達しています。「確定」を押してください';
     if (status === 'final') {
-      if (p1 === need && p2 === need) return '両者が ' + need + ' ' + unit + ' になっています';
-      if (p1 !== need && p2 !== need) return '確定するには、どちらかがちょうど ' + need + ' ' + unit + ' 必要です';
+      if (p1 === need && p2 === need) return '両者が ' + need + u + 'になっています';
+      if (p1 !== need && p2 !== need) return '確定するには、どちらかがちょうど ' + need + u + '必要です';
     }
     return '';
   }
