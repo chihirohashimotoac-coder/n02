@@ -73,6 +73,9 @@ test('結果の分類: 混雑は送り直し、結果が分からない・途中
   assert.equal(queueOutcome({ code: 'VALIDATION' }), 'rejected');
   // 前の送信の結果が分からないまま拒まれた: 前の送信で保存されたかもしれない
   assert.equal(queueOutcome({ code: 'VALIDATION' }, true), 'conflict');
+  // ログインが変わって送らなかった（前の送信の結果が分からなければ unsure のまま。破棄させない）
+  assert.equal(queueOutcome({ code: 'AUTH_CHANGED' }, true), 'auth');
+  assert.equal(queueDroppable({ state: 'attention', reason: 'auth', unsure: true }), false);
 });
 
 test('破棄・入力欄に戻せるのは、送っていない・サーバーが実行しないと答えたものだけ', () => {

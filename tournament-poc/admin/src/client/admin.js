@@ -430,6 +430,8 @@
                 return send(request, true);
               });
             }
+            // 結果が分からない送信の後の答え（前の送信で保存された可能性は残る）
+            if (unsure && err && typeof err === 'object') err.afterUnknown = true;
             throw err;
           }
         );
@@ -658,7 +660,7 @@
     }
     // 保存待ちの自動の送り直し（createApi の BUSY・通信の失敗）も、作ったときのログインでだけ送る（別のログインで送らない）
     var queueApi = createApi(function (request, ok, fail) {
-      if (principalKey() !== request.actor) return fail({ message: 'ログインが変わりました' });
+      if (principalKey() !== request.actor) return fail({ code: 'AUTH_CHANGED', message: 'ログインが変わったため送りませんでした' });
       return createFetchRunner(win, config.endpoint, currentAuth)(request, ok, fail);
     }, { timeouts: timeouts });
 
@@ -957,7 +959,8 @@
     function queueList() {
       if (queue) return queue.list();
       try {
-        return createResultQueue(win.localStorage, QUEUE_KEY).list();
+        var list = JSON.parse(win.localStorage.getItem(QUEUE_KEY) || '[]'); // 送っている途中のものも、そのまま見せる
+        return Array.isArray(list) ? list : [];
       } catch (e) {
         return [];
       }
@@ -1021,7 +1024,8 @@
 
     function queueFailed(e, err) {
       queueSending = null;
-      var why = queueOutcome(err, e.unsure);
+      var unsure = !!e.unsure || !!(err && err.afterUnknown);
+      var why = queueOutcome(err, unsure);
       if (why === 'retry') {
         // サーバーが混み合っていて実行していない: 少し待って送る
         queue.update(e, { state: 'pending' });
@@ -1029,7 +1033,7 @@
         return;
       }
       var cause = err && err.code === 'UNCONFIRMED' && err.cause ? err.cause : err;
-      queue.update(e, { state: 'attention', reason: why, message: (cause && cause.message) || '', unsure: !!e.unsure || why === 'unknown' });
+      queue.update(e, { state: 'attention', reason: why, message: (cause && cause.message) || '', unsure: unsure || why === 'unknown' });
       toast('error', '試合結果を保存できませんでした（' + QUEUE_REASONS[why] + '）。「試合結果」タブで確かめてください。確かめるまで、この大会の後の保存待ちは送りません。');
       paintQueueCount();
       // サーバーの内容が変わった・途中で止まった: 今のサーバーの内容を見せる
@@ -1044,16 +1048,24 @@
       render();
     }
 
+    /**
+     * 入力欄に戻せる試合（入力したときから版が変わっていないものだけ。変わっていれば、対戦者や結果が変わった
+     * かもしれないので戻さない。下書きと同じ規則）
+     */
+    function queueBackMatch(e) {
+      var m = state.detail ? findMatchView(state.detail, e.matchId) : null;
+      return m && m.rev === e.payload.rev ? m : null;
+    }
+
     /** 破棄する（back: 入力欄に戻す）。送っていない・サーバーが実行しないと答えたものだけ */
     function queueDrop(e, back) {
       if (!queueDroppable(e) || queueSending === e) return;
       queue.remove(e);
-      var m = back && state.detail ? findMatchView(state.detail, e.matchId) : null;
+      var m = back ? queueBackMatch(e) : null;
       if (m) {
         var p = e.payload;
         var sets = p.p1Sets !== undefined;
         state.drafts[m.id] = { rev: m.rev, p1: String(sets ? p.p1Sets : p.p1Legs), p2: String(sets ? p.p2Sets : p.p2Legs), l1: sets ? String(p.p1Legs) : '', l2: sets ? String(p.p2Legs) : '' };
-        if (m.storedStatus === 'final') state.editing[m.id] = true; // 別の結果が確定済み: 訂正として入力し直す
       }
       render();
     }
@@ -1072,7 +1084,7 @@
       if (!queue) return el('div', { className: 'queue-box queue-box--' + e.state, role: 'status' }, [el('p', { className: 'small', text: text })]);
       if (mine && e.state === 'attention' && (e.reason === 'unknown' || e.reason === 'auth')) buttons.push(el('button', { className: 'btn btn--small btn--primary', type: 'button', text: 'サーバーで確かめる（同じ送信として送り直す）', onClick: function () { queueRetry(e); } }));
       if (queueDroppable(e) && queueSending !== e) {
-        var back = !!(state.detail && findMatchView(state.detail, e.matchId));
+        var back = !!queueBackMatch(e);
         if (back) buttons.push(el('button', { className: 'btn btn--small', type: 'button', text: e.state === 'pending' ? '取り消して入力欄に戻す' : '入力欄に戻す', onClick: function () { queueDrop(e, true); } }));
         if (e.state === 'attention' || !back) buttons.push(el('button', { className: 'btn btn--small btn--ghost', type: 'button', text: '破棄', onClick: function () { queueDrop(e, false); } }));
       }

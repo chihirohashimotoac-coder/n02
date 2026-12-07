@@ -258,6 +258,22 @@ test('保存はされたが応答が消えた: 要確認（結果が分からな
   expect((await sampleMatch(request, sample, ids[1])).status).toBe('final');
 });
 
+test('応答が消えた後の送り直しがログイン切れで拒まれた: 前の送信で保存された可能性があるので、破棄・入力欄に戻すを出さない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  await interceptSaves(page, request, async ({ route, fail, n }) => {
+    if (n === 1) return route.abort('failed');
+    return fail('AUTH_EXPIRED', 'ログインが切れました。');
+  });
+  const { card } = await openGroupD(page, request, sample);
+  await enter(card(0), 3, 1);
+  await expect(card(0).locator('.queue-box')).toContainText('ログインが切れたため送れませんでした');
+  await expect(card(0).getByRole('button', { name: '破棄' })).toHaveCount(0);
+  await expect(card(0).getByRole('button', { name: /入力欄に戻す/ })).toHaveCount(0);
+  await expect(card(0).getByRole('button', { name: /サーバーで確かめる/ })).toBeVisible();
+  expect((await queueItems(page))[0]).toMatchObject({ state: 'attention', reason: 'auth', unsure: true });
+});
+
 test('サーバーが拒んだ: 要確認（拒否）で止め、「入力欄に戻す」で入力した点数を下書きに戻す', async ({ page, request }) => {
   const sample = await publishedSample(request);
   await routeAppsScript(page, request);
@@ -287,6 +303,8 @@ test('同じ試合を別の人が先に確定していた: 上書きせず要確
   expect((await adminCall(request, 'saveMatchResult', { matchId: m.id, rev: m.rev, status: 'final', p1Legs: 0, p2Legs: 3 }, sample.auth)).ok).toBe(true);
   release();
   await expect(card(0).locator('.queue-box')).toContainText('要確認（3-1）: サーバーの内容が変わっていたため保存しませんでした');
+  // 試合の版が変わったので、入力した点数を入力欄に戻さない（別の人の結果を、その結果を見ないまま上書きさせない）
+  await expect(card(0).getByRole('button', { name: '入力欄に戻す' })).toHaveCount(0);
   await card(0).getByRole('button', { name: '破棄' }).click();
   await expect(card(0).locator('.queue-box')).toHaveCount(0);
   const s = await sampleMatch(request, sample, ids[0]);
