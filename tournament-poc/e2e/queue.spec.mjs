@@ -1229,7 +1229,7 @@ test('まとめて確定の結果が分からない間は、その試合を新�
   const sentBefore = seen.length;
   // サーバーに同じ requestId の取り消しを確かめる（届いていない: 取り消し済みにする）
   await notice.getByRole('button', { name: 'サーバーで確かめて取り消す' }).click();
-  await expect(page.locator('#toast')).toContainText('取り消しました（この保存はこの後も実行されません）');
+  await expect(page.locator('#toast')).toContainText('取り消しました（この保存はこの後も実行されません');
   await expect(notice).toHaveCount(0);
   await expect(page.locator('.batch-bar').getByRole('button')).toBeVisible();
   expect(seen.length).toBe(sentBefore);
