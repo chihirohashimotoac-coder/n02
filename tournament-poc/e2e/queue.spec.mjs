@@ -3128,3 +3128,77 @@ test('セット制: Leg 数（合計）がセット数と合わない結果は�
   await waitSaved(page);
   expect(seen.length).toBe(1);
 });
+
+// ---- Codex 監査 B-22 ----
+
+test('別のタブで入れた保存待ちを「入力し直す」: このタブで入力しかけた別の内容は上書きせず、保存待ちの結果は案内に出す', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  await card(1).locator('input').nth(0).fill('3');
+  await card(1).locator('input').nth(1).fill('2');
+  // 別のタブが入れた保存待ち（3-1）が、版の競合で拒まれた
+  const entry = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 1, message: 'ほかの人が先に更新しました。', createdAt: Date.now(), id: 'peer-redo-keeps-draft-01', matchId: m1.id, rev: m1.rev, state: 'conflict', sides: [m1.p1.id, m1.p2.id], payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, p1Legs: '3', p2Legs: '1', spec: m1.spec } };
+  await page.evaluate((e) => {
+    const key = 'tpoc-q:' + e.id;
+    localStorage.setItem(key, JSON.stringify(e));
+    window.dispatchEvent(new StorageEvent('storage', { key, oldValue: null, newValue: JSON.stringify(e), storageArea: localStorage }));
+  }, entry);
+  await card(1).getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await expect(page.locator('#toast')).toContainText('この画面で入力しかけた別の内容があるため');
+  await expect(card(1).locator('input').nth(0)).toHaveValue('3');
+  await expect(card(1).locator('input').nth(1)).toHaveValue('2');
+  await expect(card(1).getByRole('alert').filter({ hasText: '欄に戻せませんでした' })).toContainText('入力していた結果「3 - 1 Legs」');
+});
+
+test('セット制: 読み直しより先に「入力し直す」を押した後で形式が変わっても、入力しかけた Leg 数（合計）を案内に出す', async ({ page, request }) => {
+  const s = await smallEvent(request, { format: 'sets', bestOf: 5, setBestOf: 3 }, 2);
+  const m = s.matches[0];
+  const entry = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: s.id, okMessage: '', tries: 1, message: 'ほかの人が先に更新しました。', createdAt: Date.now(), id: 'sets-redo-before-reload1', matchId: m.id, rev: m.rev, state: 'conflict', sides: [m.p1.id, m.p2.id], payload: { matchId: m.id, rev: m.rev, status: 'final', correction: false, p1Sets: '3', p2Sets: '1', p1Legs: '6', p2Legs: '3', spec: m.spec } };
+  await seedEntry(page, entry);
+  const card = await openSmall(page, request, s);
+  // 別の画面で形式を変える（この画面はまだ読み直していない）
+  const st = (await adminCall(request, 'eventDetail', { eventId: s.id }, s.auth)).data.stages[0];
+  expect((await adminCall(request, 'updateStage', { stageId: st.id, rev: st.rev, rule: { format: 'sets', bestOf: 5, setBestOf: 5 } }, s.auth)).ok).toBe(true);
+  await card(m).getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await expect(card(m)).toContainText('この試合の形式（Best of など）が変わったため、入力欄には戻せません');
+  await expect(card(m)).toContainText('入力しかけた結果（3-1・Leg 6-3）');
+});
+
+test('結果が分からなかった後の送り直しが競合した保存待ち: 読み直しを待つ間も、競合した結果を勝者として出さない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  await interceptSaves(page, request, async ({ route, reply, n }) => {
+    if (n === 1) return route.abort('failed');
+    return reply(JSON.stringify({ ok: false, error: { code: 'CONFLICT', message: 'ほかの人が先に更新しました。' } }));
+  });
+  const { card } = await openGroupD(page, request, sample);
+  let hold = false;
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (hold && body.action === 'eventDetail') await delay(8000);
+    return route.fallback();
+  });
+  hold = true;
+  await card(1).locator('input').nth(0).fill('3');
+  await card(1).locator('input').nth(1).fill('1');
+  await card(1).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(card(1).getByRole('alert')).toContainText('保存できたか確認できないうちに、サーバーの内容が変わりました', { timeout: 5000 });
+  await expect(card(1).locator('.match-editor__winner')).toHaveCount(0);
+  await expect(card(1).locator('.status')).not.toContainText('確定');
+});
+
+test('セット制: Leg 数（合計）を片方だけ入れた結果は保存待ちに入れない', async ({ page, request }) => {
+  const s = await smallEvent(request, { format: 'sets', bestOf: 5, setBestOf: 3 }, 2);
+  const card = await openSmall(page, request, s);
+  const m0 = s.matches[0];
+  const inputs = card(m0).locator('input');
+  await inputs.nth(0).fill('3');
+  await inputs.nth(1).fill('0');
+  await inputs.nth(2).fill('6');
+  await card(m0).getByRole('button', { name: '確定', exact: true }).click();
+  await expect(card(m0).locator('.match-editor__msg')).toHaveText('取得 Leg 数は両方入力するか、両方空欄にしてください');
+  expect(await queueCount(page)).toBe(0);
+  await expect(card(m0).locator('.match-editor__winner')).toHaveCount(0);
+});

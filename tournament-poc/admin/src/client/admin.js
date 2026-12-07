@@ -158,9 +158,11 @@
     return '';
   }
 
-  /** セット制の取得 Leg 数（合計・任意）がセット数と合うか（サーバーの evaluateMatchInput_ と同じ規則。両方入力したときだけ確かめる） */
+  /** セット制の取得 Leg 数（合計・任意）がセット数と合うか（サーバーの evaluateMatchInput_ と同じ規則。両方空欄なら確かめない） */
   function checkSetLegs(status, s1, s2, l1, l2, setBestOf) {
-    if (l1 === '' || l2 === '') return '';
+    if (l1 === '' && l2 === '') return '';
+    // 片方だけの入力はサーバーが拒む（両方入力するか、両方空欄。Codex 監査 B-22）
+    if (l1 === '' || l2 === '') return '取得 Leg 数は両方入力するか、両方空欄にしてください';
     if (!/^\d+$/.test(String(l1)) || !/^\d+$/.test(String(l2))) return '取得 Leg 数は 0 以上の整数で入力してください';
     s1 = Number(s1);
     s2 = Number(s2);
@@ -1287,7 +1289,8 @@
         // サーバーの版が変わった（別の人の変更・前の試合の訂正で対戦者が変わったなど）: サーバーの内容を出し、入力は案内の中だけに出す
         var e = map[m.id];
         // サーバーが拒んだ（結果が分からなかったことのない）保存待ち: 確定・勝者として重ねない（入力は案内の中だけに出す。Codex 監査 B-18）
-        if ((e.state === 'failed' || e.state === 'conflict') && !e.unsure) return Object.assign({}, m, { queued: e });
+        // 結果が分からなかった後に競合した（別の人の変更）保存待ちも重ねない（Codex 監査 B-22）
+        if (e.state === 'conflict' || (e.state === 'failed' && !e.unsure)) return Object.assign({}, m, { queued: e });
         // 版か形式が違う（形式の変更は版を変えない）: 入力した点数を今の形式で数えて見せない（案内の中だけに入力した単位で出す）
         return e.rev === m.rev && (!e.payload.spec || sameSpec(e.payload.spec, m.spec)) ? overlayMatch(m, e) : Object.assign({}, m, { queued: e });
       });
@@ -1705,6 +1708,7 @@
         e.state = 'conflict';
         e.message = '保存できたか確認できないうちに、サーバーの内容が変わりました。表示されている最新の内容を確かめてから、入力し直すか取り消してください。';
         if (!queueSave(e)) queueStall(e);
+        queueRepaint(e.eventId); // 読み直しを待つ間も、競合した結果を勝者として出さない（Codex 監査 B-22）
         if (state.detail && state.detail.event.id === e.eventId) loadDetail(e.eventId, true);
         return;
       }
@@ -1979,32 +1983,41 @@
         // 対戦者の記録がない保存待ち（以前の版）は、試合の版が同じときだけ対戦者も同じとみなす
         var sidesChanged = !!now && (e.sides ? e.sides[0] !== (now.p1 ? now.p1.id : '') || e.sides[1] !== (now.p2 ? now.p2.id : '') : e.rev !== now.rev && !!e.payload.resultType);
         // 特殊な結果（種類・勝者・理由）は形式が変わっても欄に戻す（その時点の Leg 数だけは欄が戻さず知らせる。Codex 監査 B-14）
-        if (!now || sidesChanged || (!e.payload.resultType && (e.payload.spec ? !sameSpec(e.payload.spec, now.spec) : e.rev !== now.rev))) {
-          keepInput = false;
-          var q = e.payload;
-          var legsWas = q.p1Legs !== undefined && q.p1Legs !== null && q.p1Legs !== '' ? q.p1Legs + ' - ' + q.p2Legs + ' Legs' : '';
-          var was = q.resultType ? '特殊な結果（' + (q.winnerSide === 2 ? '勝者は 2 番目の選手' : '勝者は 1 番目の選手') + '・理由「' + (q.note || '') + '」' + (legsWas ? '・' + legsWas : '') + '）' : q.p1Sets !== undefined ? q.p1Sets + ' - ' + q.p2Sets + ' Sets' + (legsWas ? '（' + legsWas + '）' : '') : legsWas;
-          // 知らせ（消える）だけでなく、閉じるまで残る「戻せなかった入力」にも出す（Leg 数を含めて。Codex 監査 B-21）
-          if (was) (state.lostInput[e.matchId] = state.lostInput[e.matchId] || []).push({ actor: draftOwner(), eventId: e.eventId, name: '入力していた結果', value: was });
-          toast('error', (sidesChanged ? '入力した後にこの試合の対戦者が変わったため' : e.payload.spec ? '入力した後にこの試合の形式（Best of など）が変わったため' : '入力した後にこの試合が別の画面で変わったため') + '、入力欄には戻していません。今の内容を確かめて入力し直してください。' + (was ? '（入力していた結果: ' + was + '）' : ''));
-        }
+        var why = !now || sidesChanged || (!e.payload.resultType && (e.payload.spec ? !sameSpec(e.payload.spec, now.spec) : e.rev !== now.rev))
+          ? (sidesChanged ? '入力した後にこの試合の対戦者が変わったため' : e.payload.spec ? '入力した後にこの試合の形式（Best of など）が変わったため' : '入力した後にこの試合が別の画面で変わったため')
+          : '';
+      }
+      var p = e.payload;
+      var sets = p.p1Sets !== undefined;
+      var str = function (v) {
+        return v === null || v === undefined ? '' : String(v);
+      };
+      var restored = keepInput
+        ? p.resultType
+          ? { actor: e.actor, rev: e.rev, spec: p.spec || (now && now.spec), sides: e.sides, type: p.resultType, winner: String(p.winnerSide || 1), note: p.note || '', l1: str(p.p1Legs), l2: str(p.p2Legs) }
+          : { actor: draftOwner(), rev: e.rev, spec: p.spec || (now && now.spec), sides: e.sides, fromQueue: true, p1: str(sets ? p.p1Sets : p.p1Legs), p2: str(sets ? p.p2Sets : p.p2Legs), l1: sets ? str(p.p1Legs) : '', l2: sets ? str(p.p2Legs) : '' }
+        : null;
+      // このタブに別の入力しかけた内容がある（別のタブで入れた保存待ちを、このタブで「入力し直す」）: 上書きしない（Codex 監査 B-22）
+      if (restored && !why) {
+        var keys = p.resultType ? ['type', 'winner', 'note', 'l1', 'l2'] : ['p1', 'p2', 'l1', 'l2'];
+        var mine = p.resultType ? state.specialDraft[e.matchId] : state.drafts[e.matchId];
+        if (mine && mine.actor === restored.actor && keys.some(function (k) { return (mine[k] || '') !== restored[k]; })) why = 'この試合には、この画面で入力しかけた別の内容があるため';
+      }
+      if (keepInput && why) {
+        keepInput = false;
+        var legsWas = p.p1Legs !== undefined && p.p1Legs !== null && p.p1Legs !== '' ? p.p1Legs + ' - ' + p.p2Legs + ' Legs' : '';
+        var was = p.resultType ? '特殊な結果（' + (p.winnerSide === 2 ? '勝者は 2 番目の選手' : '勝者は 1 番目の選手') + '・理由「' + (p.note || '') + '」' + (legsWas ? '・' + legsWas : '') + '）' : sets ? p.p1Sets + ' - ' + p.p2Sets + ' Sets' + (legsWas ? '（' + legsWas + '）' : '') : legsWas;
+        // 知らせ（消える）だけでなく、閉じるまで残る「戻せなかった入力」にも出す（Leg 数を含めて。Codex 監査 B-21）
+        if (was) (state.lostInput[e.matchId] = state.lostInput[e.matchId] || []).push({ actor: draftOwner(), eventId: e.eventId, name: '入力していた結果', value: was });
+        toast('error', why + '、入力欄には戻していません。今の内容を確かめて入力し直してください。' + (was ? '（入力していた結果: ' + was + '）' : ''));
       }
       if (keepInput) {
-        var x = e;
-        var p = x.payload;
-        var sets = p.p1Sets !== undefined;
-        var str = function (v) {
-          return v === null || v === undefined ? '' : String(v);
-        };
+        state.editing[e.matchId] = true; // 確定済みの試合の訂正なら、訂正の欄を開いたままにする（閉じた欄では下書きが捨てられる）
         if (p.resultType) {
           // 特殊な結果: 種類・勝者・理由・Leg を特殊な結果の欄に戻す
-          state.specialOpen[x.matchId] = true;
-          state.editing[x.matchId] = true; // 確定済みの試合の訂正なら、訂正の欄を開いたままにする
-          state.specialDraft[x.matchId] = { actor: x.actor, rev: x.rev, spec: p.spec || now.spec, sides: x.sides, type: p.resultType, winner: String(p.winnerSide || 1), note: p.note || '', l1: str(p.p1Legs), l2: str(p.p2Legs) };
-        } else {
-          state.editing[x.matchId] = true; // 確定済みの試合の訂正なら、訂正の欄を開く（閉じた欄では下書きが捨てられる）
-          state.drafts[x.matchId] = { actor: draftOwner(), rev: x.rev, spec: p.spec || now.spec, sides: x.sides, fromQueue: true, p1: str(sets ? p.p1Sets : p.p1Legs), p2: str(sets ? p.p2Sets : p.p2Legs), l1: sets ? str(p.p1Legs) : '', l2: sets ? str(p.p2Legs) : '' };
-        }
+          state.specialOpen[e.matchId] = true;
+          state.specialDraft[e.matchId] = restored;
+        } else state.drafts[e.matchId] = restored;
       }
       paintQueue();
       wakeWaiters();
@@ -5177,7 +5190,8 @@
         staleBack ? el('p', { className: 'error small', role: 'alert', text: '保存できなかった入力を戻しました。その後にこの試合の結果が変わっています。今の結果と対戦者を確かめてから保存してください。' }) : null,
         reviewDraft
           ? el('div', { className: 'match-editor__queue-box', role: 'alert' }, [
-              el('p', { className: 'error small', text: 'この画面で入力しかけた結果（' + (reviewDraft.p1 || '—') + '-' + (reviewDraft.p2 || '—') + '）は、その後にこの試合が別の画面で変わったため入力欄から外しました。' + (sidesGone ? 'この試合の対戦者が変わったため、入力欄には戻せません。今の対戦者で入力し直してください。' : specGone ? 'この試合の形式（Best of など）が変わったため、入力欄には戻せません。今の形式で入力し直してください。' : '今の対戦者と結果を確かめてから、入力欄に戻すか捨ててください。') }),
+              // セット制の Leg 数（合計）も出す（形式が変わって欄に戻せないときに、ほかに見る場所がない。Codex 監査 B-22）
+              el('p', { className: 'error small', text: 'この画面で入力しかけた結果（' + (reviewDraft.p1 || '—') + '-' + (reviewDraft.p2 || '—') + (reviewDraft.l1 || reviewDraft.l2 ? '・Leg ' + (reviewDraft.l1 || '—') + '-' + (reviewDraft.l2 || '—') : '') + '）は、その後にこの試合が別の画面で変わったため入力欄から外しました。' + (sidesGone ? 'この試合の対戦者が変わったため、入力欄には戻せません。今の対戦者で入力し直してください。' : specGone ? 'この試合の形式（Best of など）が変わったため、入力欄には戻せません。今の形式で入力し直してください。' : '今の対戦者と結果を確かめてから、入力欄に戻すか捨ててください。') }),
               el('div', { className: 'btn-row' }, [
                 specGone ? null : el('button', { className: 'btn btn--small', type: 'button', text: '入力欄に戻す', onClick: function () { reviewDraft.rev = m.rev; if (m.storedStatus === 'final') state.editing[m.id] = true; render(); } }),
                 el('button', { className: 'btn btn--small btn--ghost', type: 'button', text: '捨てる', onClick: function () { delete state.drafts[m.id]; render(); } }),
