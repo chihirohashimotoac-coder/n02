@@ -11919,7 +11919,7 @@ function runMutation_(user, action, spec, payload, requestId, auth, respond, can
     // 後から届いた同じ requestId の要求を実行しない（重複の扱い）。途中まで書いた要求（sameJournal）も二度と実行しない。
     // shortcut: 印はキャッシュ（REQUEST_DEDUPE_TTL_SEC・消えることもある）。それより後に届いた要求は版（rev）の照合だけが守る
     if (cancel) {
-      cache.put(dedupeKey, JSON.stringify({ cancelled: true }), ADMIN_CONFIG.REQUEST_DEDUPE_TTL_SEC);
+      cache.put(dedupeKey, JSON.stringify({ cancelled: true, partial: sameJournal }), ADMIN_CONFIG.REQUEST_DEDUPE_TTL_SEC);
       return { cancelled: true, partial: sameJournal };
     }
     var markKind = spec.needsStorage === false ? '' : DURABLE_DEDUPE_ACTIONS_[action] || '';
@@ -12035,7 +12035,8 @@ function settledResult_(stored) {
   } catch (e) {
     memo = {};
   }
-  return memo.cancelled ? { cancelled: true } : { executed: true };
+  // 途中まで書いた要求の取り消しは、何度問い合わせても partial を返す（Codex 監査 B-10）
+  return memo.cancelled ? { cancelled: true, partial: memo.partial === true } : { executed: true };
 }
 
 function duplicateResult_(stored) {

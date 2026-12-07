@@ -292,8 +292,9 @@
         );
       });
     }
-    function unconfirmed(cause, send) {
+    function unconfirmed(cause, send, request) {
       return {
+        request: request, // 送った要求（requestId・内容）。結果の分からない試合結果の保存を、同じ requestId で確かめるため
         code: 'UNCONFIRMED',
         message: '保存できたか確認できませんでした（理由: ' + String((cause && cause.message) || '通信が切れました').replace(/。\s*/g, ' ').replace(/（/g, ' ').replace(/）/g, '').replace(/\s+/g, ' ').trim() + '）。入力した内容は残しています。最新の状態を読み込んで確認してください。',
         cause: cause,
@@ -329,9 +330,13 @@
               });
             }
             if (code === 'NETWORK' || code === 'TIMEOUT' || code === 'PARTIAL_WRITE' || (unsure && AFTER_UNKNOWN_SUSPECT[code])) {
-              throw unconfirmed(err, function () {
-                return send(request, true);
-              });
+              throw unconfirmed(
+                err,
+                function () {
+                  return send(request, true);
+                },
+                request
+              );
             }
             throw err;
           }
@@ -684,20 +689,40 @@
      * （サーバーが二重実行を防ぐので、前の送信で保存されていれば保存済みとして返る）
      */
     var noticeBox = null;
+    var DELTA_SAVES = { saveMatchResult: true, saveMatchResults: true };
     function showUnconfirmed(action, err, okMessage, sentFrom) {
       // 閉じるまで残る案内は画面の上に出す（下の通知欄は数秒で消える知らせ用。下の入力欄やボタンと重ねない）
       if (!noticeBox) {
         noticeBox = el('div', { className: 'notice-box' });
         doc.body.appendChild(noticeBox);
       }
+      var req = DELTA_SAVES[action] && err.request ? err.request : null;
+      // 前の案内は消す。ただし結果の分からない別の試合結果の保存の案内は残す（その試合を確かめる手段をなくさない）
       Array.prototype.forEach.call(noticeBox.querySelectorAll('.toast--unconfirmed'), function (n) {
-        n.parentNode.removeChild(n);
+        var rid = n.getAttribute('data-request') || '';
+        if (!rid || (req && rid === req.requestId)) n.parentNode.removeChild(n);
       });
-      var box = el('div', { className: 'toast toast--error toast--unconfirmed', role: 'alert' });
+      var box = el('div', { className: 'toast toast--error toast--unconfirmed', role: 'alert', 'data-request': req ? req.requestId : null });
       var close = function () {
         if (box.parentNode) box.parentNode.removeChild(box);
       };
       box.appendChild(el('p', { text: err.message }));
+      // 試合結果の保存: 結果が分かるまで、その試合を入力させない（新しい requestId で同じ結果を送らせない）
+      var sentBy = actorKey();
+      if (req) {
+        var p0 = req.payload || {};
+        (p0.results || [p0]).forEach(function (r) {
+          if (r && r.matchId) unsureSave[r.matchId] = req.requestId;
+        });
+      }
+      var settle = function (res) {
+        releaseUnsureSave(req.requestId);
+        close();
+        if (res.executed) toast('ok', 'この保存はサーバーで実行されていました。最新の内容を読み直します。');
+        else if (res.partial) toast('error', '取り消しました。保存が途中まで書き込まれた可能性があります。勝ち上がり・順位などの内容を確かめてください。');
+        else toast('ok', '取り消しました（サーバーでは実行されていません）。最新の内容を読み直します。');
+        reloadCurrent();
+      };
       box.appendChild(
         el('div', { className: 'btn-row' }, [
           el('button', {
@@ -725,11 +750,41 @@
                   runMutation(action, function () {
                     close();
                     return err.resend();
-                  }, okMessage, sentFrom);
+                  }, okMessage, sentFrom).then(function (data) {
+                    if (data && req) releaseUnsureSave(req.requestId);
+                  });
                 },
               })
             : null,
-          el('button', { className: 'btn btn--small btn--ghost', type: 'button', text: '閉じる', onClick: close }),
+          req
+            ? el('button', {
+                className: 'btn btn--small',
+                type: 'button',
+                text: 'サーバーで確かめて取り消す',
+                onClick: function () {
+                  // 送ったときのログインで（重複防止の印は利用者ごと）
+                  if (actorKey() !== sentBy || !currentAuth()) {
+                    toast('error', '送ったときのログインで確かめてください。');
+                    return;
+                  }
+                  var auth = currentAuth();
+                  createFetchRunner(win, config.endpoint, function () {
+                    return auth;
+                  })(
+                    { action: action, payload: req.payload, requestId: req.requestId, cancel: true, timeoutMs: timeouts.mutate },
+                    function (res) {
+                      if (res && res.ok && res.data && (res.data.cancelled || res.data.executed)) settle(res.data);
+                      else toast('error', 'サーバーで確かめられませんでした（' + ((res && res.error && res.error.message) || '不明な応答') + '）。もう一度押してください。');
+                    },
+                    function () {
+                      toast('error', 'サーバーで確かめられませんでした（通信できません）。通信できるときに、もう一度押してください。');
+                    }
+                  );
+                },
+              })
+            : null,
+          // 試合結果の保存は、結果が分かるまで案内を閉じさせない（試合を止めたままになるため）
+          req ? null : el('button', { className: 'btn btn--small btn--ghost', type: 'button', text: '閉じる', onClick: close }),
         ])
       );
       noticeBox.appendChild(box);
@@ -1163,7 +1218,8 @@
       var hidden = queueHidden(eventId);
       if (!queueFor(eventId).length && !hidden) return false;
       var other = eventId !== state.eventId; // 保存待ちは開いている大会の分だけ送る（前期の分は前期を開くと送る）
-      toast('error', hidden ? 'この端末に、別のログイン（または前のログイン）で入力した' + (other ? '前期の大会' : 'この大会') + 'の保存待ちの試合結果があります。入力した人でログインして保存を終えるか取り消してから操作してください（Google のログインが古いときは、ログインし直してください）。' : other ? '前期の大会に保存待ち・保存できていない試合結果があります。前期の大会を開いて保存を終えてから、もう一度押してください。' : '保存待ち・保存できていない試合結果があります。保存が終わってから（保存できていない結果は「試合結果」タブで確かめてから）、もう一度押してください。');
+      if (hidden && !other && obsoleteStaffEntries(eventId).length) toast('error', '管理パスワードが変わる前のログインで残した保存待ちがあります。「試合結果」タブの「サーバーで確かめて片付ける」で片付けてから、もう一度押してください。');
+      else toast('error', hidden ? 'この端末に、別のログイン（または前のログイン）で入力した' + (other ? '前期の大会' : 'この大会') + 'の保存待ちの試合結果があります。入力した人でログインして保存を終えるか取り消してから操作してください（Google のログインが古いときは、ログインし直してください）。' : other ? '前期の大会に保存待ち・保存できていない試合結果があります。前期の大会を開いて保存を終えてから、もう一度押してください。' : '保存待ち・保存できていない試合結果があります。保存が終わってから（保存できていない結果は「試合結果」タブで確かめてから）、もう一度押してください。');
       pumpQueue();
       return true;
     }
@@ -1184,6 +1240,10 @@
     function saveResult(m, payload, okMessage, cleanup) {
       // 入力したときの試合の形式を添える（形式が変わった後に、古い形式の入力を別の形式として数えさせない）
       if (m.spec) payload.spec = sentSpec(m);
+      if (unsureSave[m.id] !== undefined) {
+        toast('error', 'この試合は、保存できたか分からない結果があります。画面の上の案内の「同じ操作としてもう一度送る」か「サーバーで確かめて取り消す」で確かめてから入力してください。');
+        return Promise.resolve(false);
+      }
       if (heldUnsure(m.id)) {
         toast('error', 'この試合は、保存できたか分からないまま取り消した結果があります。最新の内容を読み込んでから入力してください。');
         if (state.detail) loadDetail(state.detail.event.id, true);
@@ -1249,8 +1309,17 @@
     // 結果が分からないまま取り消した試合 { 試合 ID: 取り消した後の queueSavedEpoch }。取り消した後に始めた読み込みで
     // サーバーの内容を読み直すまで入力させない（setDetail で外す）
     var unsureHold = {};
+    // 応答を待つ保存（従来の保存・まとめて確定）の結果が分からない試合 { 試合 ID: requestId }（Codex 監査 B-10）。
+    // 読み直しでは外さない。同じ requestId で送り直して保存できるか、サーバーに取り消しを確かめるまで入力させない
+    // shortcut: このタブの中だけ（ページを読み込み直すと requestId ごと失われる。main の応答を待つ操作と同じ）
+    var unsureSave = {};
     function heldUnsure(matchId) {
-      return unsureHold[matchId] !== undefined;
+      return unsureHold[matchId] !== undefined || unsureSave[matchId] !== undefined;
+    }
+    function releaseUnsureSave(requestId) {
+      Object.keys(unsureSave).forEach(function (id) {
+        if (unsureSave[id] === requestId) delete unsureSave[id];
+      });
     }
     function holdUnsure(matchId) {
       queueSavedEpoch++; // 取り消す前に始めた読み込みは使い回さない・保存の後の内容として扱わない
@@ -1407,7 +1476,8 @@
         function (data) {
           queueSending = null;
           mutationEpoch++;
-          if (data && data.cancelled) return paintQueue(); // 取り消した要求（サーバーは実行していない）。保存できたと知らせない
+          // 取り消した要求（サーバーは実行していない。取り消しの答えが届かなかった）: 保存できたと知らせず、送り直さずに外す
+          if (data && data.cancelled) return queueCancelledOnServer(e, data.partial);
           queueSavedEpoch++;
           queueRemove(e);
           queueNoteSaved(e);
@@ -1539,18 +1609,60 @@
     }
 
     /**
-     * 保存できていない結果を、利用者の操作で処理する。同じ試合で後に続く保存待ちも外す（前の保存を前提にした版のため。
-     * 残すと、前の保存が別の人の変更で拒まれたときに、その版で別の人の結果を上書きしうる）。
-     * keepInput なら、その試合の最後の入力を入力欄（下書き）に戻す
+     * 管理パスワードが変わる前のスタッフのログインで残した、この大会の保存待ち（Codex 監査 B-10）。前のログインはもう使えないので
+     * 送れない。サーバーの重複防止の印はスタッフでは大会ごと（パスワードによらない）なので、今のスタッフのログインで
+     * 同じ requestId の取り消しを問い合わせて片付けられる（点数は見せない）
      */
+    function obsoleteStaffEntries(eventId) {
+      var me = queueActor();
+      if (!queueStore || me.indexOf('staff:' + eventId + '#') !== 0) return [];
+      return queueAll().filter(function (e) {
+        return e.eventId === eventId && e.actor !== me && String(e.actor).split('#')[0] === 'staff:' + eventId;
+      });
+    }
+    function resolveObsoleteStaff(eventId) {
+      var s = staffLogin(eventId);
+      if (!s) return;
+      var partial = 0;
+      var failed = 0;
+      var chain = Promise.resolve();
+      obsoleteStaffEntries(eventId).forEach(function (e) {
+        chain = chain.then(function () {
+          return underQueueLock(function () {
+            if (!queueStillThere(e)) return null;
+            return cancelOnServer(e, { session: s.session }).then(
+              function (res) {
+                if (res.partial) partial++;
+                if (!queueStillThere(e)) return;
+                if (res.executed) queueSavedEpoch++;
+                queueRemove(e);
+              },
+              function () {
+                failed++;
+              }
+            );
+          });
+        });
+      });
+      return chain.then(function () {
+        if (failed) toast('error', failed + ' 件はサーバーで確かめられなかったため、残しています。通信できるときに、もう一度押してください。');
+        else if (partial) toast('error', '片付けました。途中まで書き込まれた可能性のある保存がありました。「最新に更新」で勝ち上がり・順位などを確かめてください。');
+        else toast('ok', '片付けました。最新の内容を読み直します。');
+        paintQueue();
+        wakeWaiters();
+        if (state.eventId) loadDetail(state.eventId, true);
+        else render();
+      });
+    }
+
     /**
      * 結果の分からない保存待ちを外す前に、同じ requestId でサーバーに取り消しを問い合わせる（Codex 監査 B-8）。
      * 届いていなければ後から届いても実行されず（cancelled）、実行済みなら executed。答えが得られなければ外さない
      */
     var queueCancelling = {};
-    function cancelOnServer(e) {
+    function cancelOnServer(e, withAuth) {
       return new Promise(function (resolve, reject) {
-        var auth = authFor(e);
+        var auth = withAuth || authFor(e);
         if (!auth) return reject({ message: '入力した人でログインしてから取り消してください。' });
         createFetchRunner(win, config.endpoint, function () {
           return auth;
@@ -1567,7 +1679,40 @@
       });
     }
 
-    function queueDiscard(e, keepInput, settled) {
+    /**
+     * 取り消し・「同じ操作としてもう一度送る」の判断と端末の書き換えは、送信と同じロック（tpoc-queue）の中で行う
+     * （別のタブが送り始めるのと、このタブが外すのが行き違わないように。Codex 監査 B-10）。ロックの中では端末を読み直して判断する
+     */
+    function underQueueLock(fn) {
+      return queueLock ? queueLock.request('tpoc-queue', fn) : Promise.resolve(fn());
+    }
+    /** 保存できていない結果を利用者の操作で外す。keepInput なら、入力した結果を入力欄（下書き）に戻す */
+    function queueDiscard(e, keepInput) {
+      return underQueueLock(function () {
+        return queueDiscardNow(e, keepInput, false);
+      });
+    }
+
+    /** サーバーで取り消し済みだった（取り消しの問い合わせの答え・送り直しへの答え）。途中まで書いていたら、確かめてもらってから外す */
+    function queueCancelledOnServer(e, partial) {
+      var cur = queueRead(QUEUE_PREFIX + e.id);
+      if (!cur || cur.state === 'discarded') {
+        paintQueue();
+        return render();
+      }
+      if (partial && !cur.partialSeen) {
+        cur.partialSeen = true;
+        cur.unsure = true;
+        cur.manual = true;
+        cur.state = 'failed';
+        cur.message = 'この保存は途中まで書き込まれた可能性があります（取り消し済みのため、この結果はもう送られません）。「最新に更新」で勝ち上がり・順位などの内容を確かめてから、もう一度「この入力を取り消す」を押してください。';
+        if (!queueSave(cur)) queueStall(cur);
+        return queueRepaint(cur.eventId);
+      }
+      return queueDiscardNow(cur, false, true);
+    }
+
+    function queueDiscardNow(e, keepInput, settled) {
       // 描いたときの内容でなく端末の今の内容で判断する（別のタブが送り直し始めた・結果が分からなくなったかもしれない）
       var cur = queueRead(QUEUE_PREFIX + e.id);
       if (!cur || cur.state === 'discarded') {
@@ -1582,10 +1727,10 @@
         if (queueCancelling[e.id]) return;
         queueCancelling[e.id] = true;
         toast('ok', 'サーバーで、この結果が保存されたかを確かめています…');
-        cancelOnServer(e).then(
+        return cancelOnServer(e).then(
           function (res) {
             delete queueCancelling[e.id];
-            if (!res.executed) return queueDiscard(e, false, true);
+            if (!res.executed) return queueCancelledOnServer(e, res.partial);
             // 実行済みだった: 保存できた結果として外す（入力し直させない）
             if (!queueStillThere(e)) return render();
             queueSavedEpoch++;
@@ -1601,7 +1746,6 @@
             toast('error', 'サーバーで確かめられなかったため、取り消していません（' + ((err && err.message) || '不明なエラー') + '）。通信できるときに、もう一度取り消してください。');
           }
         );
-        return;
       }
       if (unknown) keepInput = false; // 結果が分からない: 新しい requestId で同じ結果を入れ直させない
       if (unknown) e.unsure = true; // 別のタブにも結果が分からなかったことを伝える（取り消しの印に残す）
@@ -1660,6 +1804,11 @@
     }
 
     function queueResend(e) {
+      return underQueueLock(function () {
+        queueResendNow(e);
+      });
+    }
+    function queueResendNow(e) {
       if (!queueStillThere(e)) return render(); // 別のタブで取り消された・保存済み
       e = queueRead(QUEUE_PREFIX + e.id); // 端末の今の内容（結果が分からなかった印 unsure を落とさない）
       // 別のタブがもう送り始めた（manual でない）: 古いボタンで状態を書き換えない（送っている最中を「保存待ち」に戻さない）
@@ -4198,6 +4347,16 @@
           return queueNote(Object.assign({}, e, { manual: true, message: e.message || 'この保存待ちの試合が見つかりません（組み合わせの作り直しなど）。' })).body;
         }))));
       }
+      var obsolete = obsoleteStaffEntries(d.event.id);
+      if (obsolete.length) {
+        wrap.appendChild(
+          el('section', { className: 'panel', role: 'alert' }, [
+            el('h3', { text: '管理パスワードが変わる前のログインで残した保存待ち（' + obsolete.length + ' 件）' }),
+            el('p', { className: 'small', text: '管理パスワードが変更されたため、この端末に残ったこれらの試合結果はもう送れません（入力した点数は表示しません）。サーバーで保存されたかを確かめてから端末から片付けます。片付けるまで、この大会の進出・削除などの操作は止めています。' }),
+            el('div', { className: 'btn-row' }, [el('button', { className: 'btn btn--small', type: 'button', text: 'サーバーで確かめて片付ける', onClick: function () { resolveObsoleteStaff(d.event.id); } })]),
+          ])
+        );
+      }
       // 試合がなくなった（対戦カードの削除など）ために、戻せなかった入力を出す場所がないもの
       var lostOrphans = Object.keys(state.lostInput).filter(function (id) {
         return id !== '@' && !known[id] && lostFor(id).length;
@@ -6029,27 +6188,51 @@
     function manualOrderEditor(st, g, nameOf) {
       var d = state.detail;
       var standings = g ? g.standings : st.standings;
-      var order = standings.map(function (r) {
+      var server = standings.map(function (r) {
         return r.playerId;
       });
+      var order = server.slice();
       var scope = g ? { groupId: g.id } : {};
+      // 並べ替えた順番は保存するまで画面の記憶に残す（別のタブの保存などの描き直しで消さない。Codex 監査 B-10）。
+      // 元にした順位が変わっていたら使わずに、並べ替えた順番を見せて確かめてもらう
+      var key = [d.event.id, st.id, g ? g.id : ''].join('|');
+      var drafts = (state.ui.orderDrafts = state.ui.orderDrafts || {});
+      var dr = drafts[key];
+      if (dr && dr.actor !== draftOwner()) dr = null;
+      var stale = null;
+      if (dr && dr.base === server.join(',')) order = dr.order.slice();
+      else if (dr) stale = dr;
+      var remember = function () {
+        drafts[key] = { actor: draftOwner(), base: server.join(','), order: order.slice() };
+      };
       var box = el('div', { className: 'stack stack--tight manual-order' });
       var draw = function () {
         box.textContent = '';
         box.appendChild(el('span', { className: 'field__label', text: '手動で順位を決める（設定した決め方で決まらない場合。上から 1 位）' }));
+        if (stale) {
+          box.appendChild(
+            el('div', { className: 'match-editor__queue-box', role: 'alert' }, [
+              el('p', { className: 'error small', text: '別の画面で順位が変わったため、並べ替えた順番（保存していません）を使っていません: ' + stale.order.map(function (pid, i) { return i + 1 + '. ' + (nameOf[pid] || '（不明）'); }).join('、') + '。今の順位を確かめて、必要なら並べ直してください。' }),
+              el('div', { className: 'btn-row' }, [el('button', { className: 'btn btn--small', type: 'button', text: '閉じる', onClick: function () { delete drafts[key]; stale = null; draw(); } })]),
+            ])
+          );
+        }
         order.forEach(function (pid, i) {
           box.appendChild(
             el('div', { className: 'row row--tight' }, [
               el('span', { className: 'tb-item', text: i + 1 + '. ' + nameOf[pid] }),
-              el('button', { className: 'btn btn--small', type: 'button', text: '↑', 'aria-label': nameOf[pid] + ' を上へ', disabled: i === 0, onClick: function () { order.splice(i - 1, 0, order.splice(i, 1)[0]); draw(); } }),
-              el('button', { className: 'btn btn--small', type: 'button', text: '↓', 'aria-label': nameOf[pid] + ' を下へ', disabled: i === order.length - 1, onClick: function () { order.splice(i + 1, 0, order.splice(i, 1)[0]); draw(); } }),
+              el('button', { className: 'btn btn--small', type: 'button', text: '↑', 'aria-label': nameOf[pid] + ' を上へ', disabled: i === 0, onClick: function () { order.splice(i - 1, 0, order.splice(i, 1)[0]); stale = null; remember(); draw(); } }),
+              el('button', { className: 'btn btn--small', type: 'button', text: '↓', 'aria-label': nameOf[pid] + ' を下へ', disabled: i === order.length - 1, onClick: function () { order.splice(i + 1, 0, order.splice(i, 1)[0]); stale = null; remember(); draw(); } }),
             ])
           );
         });
+        var done = function (data) {
+          if (data) delete drafts[key];
+        };
         box.appendChild(
           el('div', { className: 'btn-row' }, [
-            el('button', { className: 'btn', type: 'button', 'data-mut': true, text: 'この順番で決める', onClick: function () { mutate('setManualOrder', Object.assign({ eventId: d.event.id, stageId: st.id, playerIds: order }, scope), '順位を決めました。'); } }),
-            el('button', { className: 'btn btn--ghost', type: 'button', 'data-mut': true, text: '手動の順位を解除', onClick: function () { mutate('setManualOrder', Object.assign({ eventId: d.event.id, stageId: st.id, playerIds: [] }, scope), '解除しました。'); } }),
+            el('button', { className: 'btn', type: 'button', 'data-mut': true, disabled: !!stale, text: 'この順番で決める', onClick: function () { mutate('setManualOrder', Object.assign({ eventId: d.event.id, stageId: st.id, playerIds: order.slice() }, scope), '順位を決めました。').then(done); } }),
+            el('button', { className: 'btn btn--ghost', type: 'button', 'data-mut': true, text: '手動の順位を解除', onClick: function () { mutate('setManualOrder', Object.assign({ eventId: d.event.id, stageId: st.id, playerIds: [] }, scope), '解除しました。').then(done); } }),
           ])
         );
       };

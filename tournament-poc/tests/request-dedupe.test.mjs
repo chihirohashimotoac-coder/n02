@@ -195,3 +195,24 @@ test('保存の取り消しの問い合わせ: 届く前なら後の同じ要求
   assert.equal(res.error.code, 'BAD_REQUEST');
   assert.equal(p.ok('eventDetail', { eventId: id }).players.length, 3);
 });
+
+test('途中まで書き込んだ保存の取り消しの問い合わせは、何度問い合わせても partial を返す（後から届いた元の要求も実行しない）', () => {
+  const p = setupPair();
+  p.ok('initializeStorage');
+  const id = p.ok('createEvent', { name: '途中の取り消し', template: 'robin', groupCount: 1, rule: { format: 'legs', bestOf: 5 } }).eventId;
+  p.ok('addPlayers', { eventId: id, names: ['選手01', '選手02', '選手03'] });
+  const st = p.ok('eventDetail', { eventId: id }).stages[0];
+  p.ok('autoAssign', { eventId: id, stageId: st.id });
+  p.ok('generateMatches', { eventId: id, stageId: st.id });
+  const m = p.ok('eventDetail', { eventId: id }).stages[0].groups[0].matches[0];
+  const save = { matchId: m.id, rev: m.rev, status: 'final', p1Legs: 3, p2Legs: 1 };
+  // 試合の行は書いたが、履歴の書き込みで止まった（書き込みの目印が残る）
+  p.store.failSheets = ['History'];
+  assert.equal(p.call('saveMatchResult', save, { requestId: 'partial-cancel-000001' }).ok, false);
+  p.store.failSheets = [];
+  assert.deepEqual(p.ok('saveMatchResult', save, { requestId: 'partial-cancel-000001', request: { cancel: true } }), { cancelled: true, partial: true });
+  assert.deepEqual(p.ok('saveMatchResult', save, { requestId: 'partial-cancel-000001', request: { cancel: true } }), { cancelled: true, partial: true });
+  const late = p.ok('saveMatchResult', save, { requestId: 'partial-cancel-000001' });
+  assert.equal(late.cancelled, true);
+  assert.equal(late.partial, true);
+});
