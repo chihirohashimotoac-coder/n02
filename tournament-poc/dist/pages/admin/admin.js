@@ -253,6 +253,8 @@
   // 1 回目の結果が分からないまま送り直したときに、これらの応答が来たら「1 回目で保存済み」の可能性が高い（確認不能として扱う）
   // BLOCKED: 画面が送る前に止めた（試合結果の保存待ちがある）。前の送信の結果が分からないときは「確認できない」のまま（同じ requestId）
   var RESULT_SAVES = { saveMatchResult: true, saveMatchResults: true };
+  // 応答が届かなかった後の送り直しでログインが切れた: 前の送信が実行されたかは分からない（Codex 監査 B-13）
+  var AFTER_UNKNOWN_AUTH = { AUTH_INVALID: true, AUTH_REQUIRED: true, AUTH_EXPIRED: true };
   var AFTER_UNKNOWN_SUSPECT = { CONFLICT: true, ALREADY_FINAL: true, LOCKED: true, PARTIAL_WRITE: true, BUSY: true, BLOCKED: true };
 
   function resolveTimeouts(config) {
@@ -331,7 +333,7 @@
               });
             }
             // 試合結果の保存の INTERNAL は、書き込んだ後の失敗（まとめて確定の途中など）のこともある: 結果が分からないものとして扱う（Codex 監査 B-12）
-            if (code === 'NETWORK' || code === 'TIMEOUT' || code === 'PARTIAL_WRITE' || (code === 'INTERNAL' && RESULT_SAVES[request.action]) || (unsure && (AFTER_UNKNOWN_SUSPECT[code] || code === 'ACTOR_CHANGED'))) {
+            if (code === 'NETWORK' || code === 'TIMEOUT' || code === 'PARTIAL_WRITE' || (code === 'INTERNAL' && RESULT_SAVES[request.action]) || (unsure && (AFTER_UNKNOWN_SUSPECT[code] || AFTER_UNKNOWN_AUTH[code] || code === 'ACTOR_CHANGED'))) {
               throw unconfirmed(
                 err,
                 function () {
@@ -736,7 +738,9 @@
         if (res.executed) toast('ok', 'この保存はサーバーで実行されていました。最新の内容を読み直します。');
         else if (res.partial) toast('error', '取り消しました。保存が途中まで書き込まれた可能性があります。勝ち上がり・順位などの内容を確かめてください。');
         else toast('ok', '取り消しました（この保存はこの後も実行されません）。最新の内容を読み直します。');
-        reloadCurrent();
+        // 問い合わせた画面・ログインのままなら後ろで読み直す（入力中の欄を消さない。別の大会へ移っていたら読み直さない。Codex 監査 B-13）
+        if (viewKey() === sentFrom && principalKey() === sentBy && state.eventId) loadDetail(state.eventId, true);
+        else renderBackground();
       };
       box.appendChild(
         el('div', { className: 'btn-row' }, [
@@ -778,7 +782,7 @@
                     if (req && (data || known)) {
                       releaseUnsureSave(req.requestId);
                       close();
-                      render();
+                      renderBackground(); // 応答を待つ間に別の画面へ移っていても、その画面の入力中の欄を消さない
                     }
                   });
                 },
@@ -922,6 +926,8 @@
               // 欄ごとに保存する設定（S1）: 案内はその欄に出し続ける。送った内容と requestId は残す
               if (section) sectionUnconfirmed(section, err, sentFrom);
               else showUnconfirmed(action, err, okMessage, sentFrom);
+              // ログインが切れていた: 案内（requestId）は残したまま、ログインし直してもらう
+              if (err.cause && AUTH_ERRORS[err.cause.code]) handleError(err.cause);
               return null;
             }
             if (section) sectionFailed(section, err);
@@ -1700,10 +1706,7 @@
                 // 途中まで書き込まれた: 知らせた後にもう一度押されるまで残す（確かめずに外さない。Codex 監査 B-12）
                 if (res.partial && !(cur.partialSeenAt && clickedAt > cur.partialSeenAt)) {
                   partial++;
-                  if (!cur.partialSeenAt) {
-                    cur.partialSeenAt = Date.now();
-                    if (!queueSave(cur)) queueStall(cur);
-                  }
+                  markPartial(cur);
                   return;
                 }
                 if (res.executed) queueSavedEpoch++;
@@ -1777,16 +1780,23 @@
       }
       // 知らせを出した後に押された取り消しだけで外す（知らせより前に続けて押した分では外さない。Codex 監査 B-11）
       if (partial && !(cur.partialSeenAt && clickedAt > cur.partialSeenAt)) {
-        if (cur.partialSeenAt) return queueRepaint(cur.eventId);
-        cur.partialSeenAt = Date.now();
-        cur.unsure = true;
-        cur.manual = true;
-        cur.state = 'failed';
-        cur.message = 'この保存は途中まで書き込まれた可能性があります（取り消し済みのため、この結果はもう送られません）。「最新に更新」で勝ち上がり・順位などの内容を確かめてから、もう一度「この入力を取り消す」を押してください。';
-        if (!queueSave(cur)) queueStall(cur);
+        markPartial(cur);
         return queueRepaint(cur.eventId);
       }
       return queueDiscardNow(cur, false, true);
+    }
+
+    /**
+     * 取り消した保存が途中まで書き込まれていた: もう送らない（確認待ち）にして、知らせた時刻を残す。知らせた後に押された
+     * 取り消し・片付けだけで外す。前に知らせていても、送られる状態のまま残っていれば確認待ちに戻す（Codex 監査 B-13）
+     */
+    function markPartial(cur) {
+      if (!cur.partialSeenAt) cur.partialSeenAt = Date.now();
+      cur.unsure = true;
+      cur.manual = true;
+      cur.state = 'failed';
+      cur.message = 'この保存は途中まで書き込まれた可能性があります（取り消し済みのため、この結果はもう送られません）。「最新に更新」で勝ち上がり・順位などの内容を確かめてから、もう一度「この入力を取り消す」を押してください。';
+      if (!queueSave(cur)) queueStall(cur);
     }
 
     function queueDiscardNow(e, keepInput, settled, clickedAt) {
@@ -1799,6 +1809,12 @@
       // ロックを待つ間にログインが変わった: 前の人の保存待ちを外さない・入力を今の人の下書きにしない（Codex 監査 B-12）
       if (!settled && cur.actor !== queueActor()) {
         toast('error', '入力した人のログインが変わったため、取り消していません。入力した人でログインしてから操作してください。');
+        paintQueue();
+        return render();
+      }
+      // 入力欄に戻すのは、その大会を開いているときだけ（ロックを待つ間に別の大会へ移った: 外さない。点数も出さない。Codex 監査 B-13）
+      if (!settled && keepInput && !(state.detail && state.detail.event.id === cur.eventId)) {
+        toast('error', '入力した大会を開いてから「入力し直す」を押してください（保存待ちは残しています）。');
         paintQueue();
         return render();
       }
@@ -4785,11 +4801,24 @@
                 toast('error', '不戦勝・途中棄権・失格の理由を入力してください。');
                 return;
               }
+              var sent = { type: type.value, winner: winner.value, note: note.value, l1: l1.value, l2: l2.value };
+              // 応答を待つ間の描き直し（確定した試合）でもこの欄を残す: 待つ間に書き換えた値を描き直しで消さない（Codex 監査 B-13）
+              var wasEditing = !!state.editing[m.id];
+              state.editing[m.id] = true;
               saveResult(m, { matchId: m.id, rev: m.rev, status: 'final', correction: m.storedStatus === 'final', resultType: type.value, winnerSide: Number(winner.value), note: note.value, p1Legs: l1.value.trim(), p2Legs: l2.value.trim() }, '記録しました。', function () {
+                delete state.drafts[m.id];
+                // 書き換えた値は欄を開いたまま残す（描き直しが別の画面で変わった欄として「確かめた」まで保存させない）
+                var changed = Object.keys(sent).some(function (k) {
+                  var x = doc.getElementById(idp + k);
+                  return !!x && x.value !== sent[k];
+                });
+                if (changed) return;
                 delete state.specialOpen[m.id];
                 delete state.specialDraft[m.id];
                 delete state.editing[m.id];
-                delete state.drafts[m.id];
+                delete state.inputReview[m.id]; // 自分の保存で版が変わっただけ（確かめるものはない）
+              }).then(function (ok) {
+                if (!ok && !wasEditing) delete state.editing[m.id];
               });
             },
           }),
@@ -6341,7 +6370,7 @@
         box.appendChild(
           el('div', { className: 'btn-row' }, [
             // 元にした順位が変わった並べ替えの確かめ中は保存させない（setBusy が戻しても押せないよう data-locked。Codex 監査 B-11）
-            el('button', { className: 'btn', type: 'button', 'data-mut': true, 'data-locked': stale ? '1' : null, disabled: !!stale, text: 'この順番で決める', onClick: function () { if (stale) return; mutate('setManualOrder', Object.assign({ eventId: d.event.id, stageId: st.id, playerIds: order.slice() }, scope), '順位を決めました。').then(done); } }),
+            el('button', { className: 'btn', type: 'button', 'data-mut': true, 'data-locked': stale ? '1' : null, disabled: !!stale, text: 'この順番で決める', onClick: function () { if (stale || queuePending(d.event.id)) return; mutate('setManualOrder', Object.assign({ eventId: d.event.id, stageId: st.id, playerIds: order.slice() }, scope), '順位を決めました。').then(done); } }),
             el('button', { className: 'btn btn--ghost', type: 'button', 'data-mut': true, text: '手動の順位を解除', onClick: function () { mutate('setManualOrder', Object.assign({ eventId: d.event.id, stageId: st.id, playerIds: [] }, scope), '解除しました。').then(done); } }),
           ])
         );
