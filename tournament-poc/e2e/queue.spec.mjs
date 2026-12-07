@@ -2348,3 +2348,168 @@ test('試合結果の保存待ちがある間は、手動の順位を「この�
   await delay(1500);
   expect(orders).toEqual([]);
 });
+
+// ---- Codex 監査 B-14 ----
+
+test('形式が変わった後に拒まれた特殊な結果の保存待ち: 「入力し直す」で種類・勝者・理由を欄に戻す（その時点の Leg 数は戻さない）', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const entry = { v: 1, seq: 1, actor: owner(ORGANIZER), eventId: sample.event.id, okMessage: '', tries: 1, message: 'この試合の形式（Best of など）が別の画面で変わりました。', createdAt: Date.now(), id: 'spec-special-request-0001', matchId: m1.id, rev: m1.rev, state: 'conflict', payload: { matchId: m1.id, rev: m1.rev, status: 'final', correction: false, resultType: 'retired', winnerSide: 2, note: '体調不良のため', p1Legs: '2', p2Legs: '1', spec: { format: 'sets', bestOf: 5, setBestOf: 3 } } };
+  await seedEntry(page, entry);
+  await routeAppsScript(page, request);
+  const { card } = await openGroupD(page, request, sample);
+  await card(1).getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await expect(card(1).getByPlaceholder('理由（必須。運営画面だけに表示）')).toHaveValue('体調不良のため');
+  await expect(card(1).locator('#sp-' + m1.id + '-type')).toHaveValue('retired');
+  await expect(card(1).locator('#sp-' + m1.id + '-winner')).toHaveValue('2');
+  await expect(card(1).locator('#sp-' + m1.id + '-l1')).toHaveValue('');
+  await expect(card(1)).toContainText('その時点の Leg 数は戻していません');
+});
+
+test('「入力し直す」がロックを待つ間に別の大会を開いて入力した: ロックが外れても、その大会の入力中の欄を消さない', async ({ page, context, request }) => {
+  const sample = await publishedSample(request);
+  const m1 = sample.groups[3].matches[1];
+  const entry = { ...unsureEntry(sample, m1, 'relock-other-event-0001'), unsure: false, state: 'failed', manual: true, tries: 1, message: '入力を確かめてください。' };
+  await seedEntry(page, entry);
+  await routeAppsScript(page, request);
+  const other = await adminCall(request, 'createSampleEvent', { publish: true }, sample.auth);
+  expect(other.ok).toBe(true);
+  const { card } = await openGroupD(page, request, sample);
+  const holder = await context.newPage();
+  await routeAppsScript(holder, request);
+  await holder.goto(ADMIN_PAGE);
+  await holder.evaluate((id) => {
+    navigator.locks.request('tpoc-q:' + id, () => new Promise((r) => (window.__release = r)));
+  }, entry.id);
+  await card(1).getByRole('alert').getByRole('button', { name: '入力し直す' }).click();
+  await page.evaluate((id) => {
+    window.location.hash = '#e=' + id;
+  }, other.data.detail.event.id);
+  await openTab(page, '選手');
+  await page.locator('#bulk-names').fill('入力中の選手');
+  await holder.evaluate(() => window.__release());
+  await expect(page.locator('#toast')).toContainText('入力した大会を開いてから「入力し直す」を押してください');
+  await delay(500);
+  await expect(page.locator('#bulk-names')).toHaveValue('入力中の選手');
+  expect(await queueCount(page)).toBe(1);
+});
+
+test('従来の保存（1 試合）で応答が届かず、送り直しに AUTH_NOT_CONFIGURED が返った: 結果が分からないものとして止める', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await classicSave(page);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ route, forward, reply, n }) => {
+    if (n === 1) {
+      await forward();
+      return route.abort('connectionreset');
+    }
+    return reply(JSON.stringify({ ok: false, error: { code: 'AUTH_NOT_CONFIGURED', message: '管理用の設定がありません。' } }));
+  });
+  const { card } = await openGroupD(page, request, sample);
+  await card(0).locator('input').nth(0).fill('1');
+  await card(0).locator('input').nth(1).fill('0');
+  await card(0).getByRole('button', { name: '進行中として保存' }).click();
+  await expect(page.locator('.toast--unconfirmed')).toBeVisible({ timeout: 20000 });
+  expect(seen.length).toBe(2);
+});
+
+test('保存待ちが同じ requestId の送り直しで保存済みと分かった直後（読み直しの前）は、手動の順位を古い順位で送らない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  await interceptSaves(page, request, async ({ route, forward, pass, n }) => {
+    if (n === 1) {
+      await forward(); // 保存された。応答は届かない
+      return route.abort('connectionreset');
+    }
+    return pass(); // 同じ requestId: 保存済み（duplicate）
+  });
+  const orders = [];
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.action === 'setManualOrder') orders.push(body);
+    return route.fallback();
+  });
+  const { card } = await openGroupD(page, request, sample);
+  await openTab(page, '組み合わせ');
+  const editor = page.locator('.manual-order');
+  await expect(editor).toHaveCount(1);
+  const first = (await editor.locator('.tb-item').nth(0).textContent()).replace(/^1\. /, '');
+  await editor.getByRole('button', { name: first + ' を下へ' }).click();
+  // 保存の後の読み直しを遅らせる
+  let slow = false;
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (slow && body.action === 'eventDetail') await delay(5000);
+    return route.fallback();
+  });
+  await openTab(page, '試合結果');
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('0');
+  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  slow = true;
+  await waitSaved(page);
+  await openTab(page, '組み合わせ');
+  await page.locator('.manual-order').getByRole('button', { name: 'この順番で決める' }).click({ timeout: 2000 }).catch(() => {});
+  await delay(7000);
+  expect(orders).toEqual([]);
+});
+
+test('「サーバーで確かめて取り消す」で実行済みと分かった: 問い合わせより前に始めた読み込み（保存より前の内容）を使わずに読み直す', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await classicSave(page);
+  await routeAppsScript(page, request);
+  let original = null;
+  await interceptSaves(page, request, async ({ route }) => {
+    original = original || route.request().postData();
+    return route.abort('connectionreset');
+  });
+  let stale = 0;
+  const { card } = await openGroupD(page, request, sample);
+  await page.route(ADMIN_ENDPOINT, async (route) => {
+    const body = JSON.parse(route.request().postData() || '{}');
+    if (body.action !== 'eventDetail' || !original) return route.fallback();
+    // 届く前に読んだ内容を遅れて返す（1 回目だけ遅い）
+    const r = await request.post('/admin-post', { headers: { 'content-type': 'text/plain;charset=utf-8' }, data: route.request().postData() || '' });
+    const text = await r.text();
+    if (stale++ === 0) await delay(5000);
+    return route.fulfill({ status: 200, contentType: 'application/json', body: text, headers: { 'access-control-allow-origin': '*' } });
+  });
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('0');
+  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  const notice = page.locator('.toast--unconfirmed');
+  await expect(notice).toBeVisible({ timeout: 20000 });
+  await delay(500);
+  // 元の要求が後から届いて保存された
+  await request.post('/admin-post', { headers: { 'content-type': 'text/plain;charset=utf-8' }, data: original });
+  expect((await serverMatch(request, sample, sample.groups[3].matches[0].id)).status).toBe('final');
+  await notice.getByRole('button', { name: 'サーバーで確かめて取り消す' }).click();
+  await expect(page.locator('#toast')).toContainText('この保存はサーバーで実行されていました');
+  await delay(6000);
+  await expect(card(0).locator('.status')).toHaveText('確定済み');
+});
+
+test('保存待ちで応答が届かず、送り直しでログインが切れていた: 送り続けずにログインし直してもらう（結果が分からない印と requestId は残す）', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ route, forward, reply, n }) => {
+    if (n === 1) {
+      await forward();
+      return route.abort('connectionreset');
+    }
+    return reply(JSON.stringify({ ok: false, error: { code: 'AUTH_EXPIRED', message: 'ログインの有効期限が切れました。' } }));
+  });
+  const { card } = await openGroupD(page, request, sample);
+  await card(0).locator('input').nth(0).fill('3');
+  await card(0).locator('input').nth(1).fill('0');
+  await card(0).getByRole('button', { name: '確定', exact: true }).click();
+  await expect.poll(() => seen.length, { timeout: 20000 }).toBeGreaterThanOrEqual(2);
+  await delay(8000);
+  const stored = await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tpoc-q:')).map((k) => JSON.parse(localStorage.getItem(k))));
+  expect(stored.length).toBe(1);
+  expect(stored[0].state).toBe('retry');
+  expect(stored[0].unsure).toBe(true);
+  expect(stored[0].message).toContain('ログインし直すと保存を再開します');
+  expect(seen.length).toBe(2);
+  expect(new Set(seen.map((s) => s.requestId)).size).toBe(1);
+});
