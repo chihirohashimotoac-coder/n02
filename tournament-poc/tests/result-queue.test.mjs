@@ -63,6 +63,20 @@ test('状態を端末に書けたかを返す（送り始めたことを残せ�
   assert.equal(q.update(e, { state: 'pending' }), true);
 });
 
+test('外すときも端末に書けなければ外さない（取り消した結果を、読み込み直した後に送らない）。保存できた後は手元から必ず外す', () => {
+  let ok = true;
+  const q = createResultQueue({ getItem: () => null, setItem: () => { if (!ok) throw new Error('QuotaExceededError'); } }, 'k');
+  const a = entry('a', 'E1', 'g:x');
+  const b = entry('b', 'E1', 'g:x');
+  q.add(a);
+  q.add(b);
+  ok = false;
+  assert.equal(q.remove(a), false);
+  assert.equal(q.list().map((e) => e.id).join(','), 'a,b');
+  assert.equal(q.remove(a, true), false);
+  assert.equal(q.list().map((e) => e.id).join(','), 'b');
+});
+
 test('端末に書けないときは追加しない（呼び出し側が従来の保存にする）', () => {
   const q = createResultQueue({ getItem: () => null, setItem: () => { throw new Error('QuotaExceededError'); } }, 'k');
   assert.throws(() => q.add(entry('a', 'E1', 'g:x')));

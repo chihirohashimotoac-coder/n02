@@ -192,13 +192,6 @@
     function save() {
       storage.setItem(key, JSON.stringify(list));
     }
-    function trySave() {
-      try {
-        save();
-      } catch (e) {
-        /* 書けなくても手元の状態は進める */
-      }
-    }
     return {
       list: function () {
         return list.slice();
@@ -222,11 +215,20 @@
           return false;
         }
       },
-      remove: function (e) {
-        list = list.filter(function (x) {
+      /** 端末から外す。書けなければ外さずに false（force: 保存できた後など、手元からは必ず外す） */
+      remove: function (e, force) {
+        var rest = list.filter(function (x) {
           return x !== e;
         });
-        trySave();
+        var before = list;
+        list = rest;
+        try {
+          save();
+          return true;
+        } catch (err) {
+          if (!force) list = before;
+          return false;
+        }
       },
       /** 次に送るもの: その大会・そのログインの一番古い保存待ち。要確認・送信中があれば送らない */
       next: function (eventId, actor) {
@@ -863,6 +865,7 @@
                 type: 'button',
                 text: '同じ操作としてもう一度送る',
                 onClick: function () {
+                  if (queueBlocks(action, sentFrom)) return; // 案内（同じ requestId で送る手段）は残す
                   close();
                   runMutation(action, function () {
                     return err.resend();
@@ -884,25 +887,32 @@
       return Promise.resolve();
     }
 
-    function runMutation(action, sendFn, okMessage, sentFrom, section) {
-      if (state.busy) return Promise.resolve(null);
-      // 試合結果の保存待ちがある大会の書き込みは、保存が終わる（要確認は確かめる）まで送らない（保存前の結果を前提にしない）。
-      // 次期の照合は前期の保存待ちも
-      // 送り直しは最初に送った画面の大会で確かめる。ログインの印が分からないときは、ほかのログインの分も
+    /**
+     * 試合結果の保存待ちがある大会の書き込みは、保存が終わる（要確認は確かめる）まで送らない（保存前の結果を前提にしない）。
+     * 送り直しは最初に送った画面の大会で確かめる。次期の照合は前期の保存待ちも（その大会を開いて読み込んだ後だけ送る）。
+     * ログインの印が分からないときは、ほかのログインの分も。止めたら理由を出して true
+     */
+    function queueBlocks(action, sentFrom) {
       var sentEvent = String(sentFrom || viewKey()).split(':')[1] || state.eventId || '';
       var all = !principalKey();
       var waiting = sentEvent ? queueOf(sentEvent, all) : [];
-      var season = state.detail && state.detail.event.id === sentEvent ? state.detail.season : null;
-      if (action === 'reconcileNextSeason' && sentEvent !== state.eventId) {
-        // 前期の保存待ちを確かめられない（別の大会を開いている）
-        toast('error', '次期の照合は、元の大会を開いてからもう一度操作してください。');
-        return Promise.resolve(null);
+      if (action === 'reconcileNextSeason') {
+        if (!state.detail || state.detail.event.id !== sentEvent) {
+          toast('error', '次期の照合は、元の大会を開いて読み込んだ後に、もう一度操作してください。');
+          return true;
+        }
+        var season = state.detail.season;
+        if (season && season.prevEventId) waiting = waiting.concat(queueOf(season.prevEventId, all));
       }
-      if (action === 'reconcileNextSeason' && season && season.prevEventId) waiting = waiting.concat(queueOf(season.prevEventId, all));
-      if (waiting.length) {
-        var why = '試合結果の保存待ち・要確認が ' + waiting.length + ' 件あります。保存が終わってから（要確認は確かめてから）、もう一度操作してください。';
-        toast('error', why);
-        if (section) sectionFailed(section, { message: why });
+      if (!waiting.length) return false;
+      toast('error', '試合結果の保存待ち・要確認が ' + waiting.length + ' 件あります。保存が終わってから（要確認は確かめてから）、もう一度操作してください。');
+      return true;
+    }
+
+    function runMutation(action, sendFn, okMessage, sentFrom, section) {
+      if (state.busy) return Promise.resolve(null);
+      if (queueBlocks(action, sentFrom)) {
+        if (section) sectionFailed(section, { message: '試合結果の保存待ちがあるため送りませんでした。' });
         return Promise.resolve(null);
       }
       setBusy(true);
@@ -1023,7 +1033,7 @@
 
     function queueDone(e, data) {
       queueSending = null;
-      queue.remove(e);
+      queue.remove(e, true);
       queueSaved++;
       mutationEpoch++; // 保存の前に始めた読み込みの内容を使わない
       state.ui.advPreview = null; // 進出の確認は保存の前の順位で作ったもの
@@ -1051,7 +1061,7 @@
       if (err && err.code === 'MOVED') {
         // 送っていない（大会を開き直すと、同じ requestId で続きを送る）
         queue.update(e, { state: 'pending', unsure: unsure });
-        return;
+        return pumpQueue(); // 今開いている大会の保存待ちを送る
       }
       var why = queueOutcome(err, unsure);
       if (why === 'retry') {
@@ -1088,8 +1098,13 @@
     /** 破棄する（back: 入力欄に戻す）。送っていない・サーバーが実行しないと答えたものだけ */
     function queueDrop(e, back) {
       if (!queueDroppable(e) || queueSending === e || e.actor !== principalKey()) return;
-      queue.remove(e);
       var m = back ? queueBackMatch(e) : null;
+      if (back && !m) {
+        // 描き直す前の古いボタン: 試合の内容が変わったので戻さない（保存待ちは残す）
+        toast('error', '試合の内容が変わったため、入力欄に戻せません。点数を確かめてから破棄してください。');
+        return render();
+      }
+      if (!queue.remove(e)) return toast('error', '端末に保存できないため、取り消せませんでした。ブラウザーの保存領域を空けてから、もう一度操作してください。');
       if (m) {
         var p = e.payload;
         var sets = p.p1Sets !== undefined;
@@ -1470,6 +1485,7 @@
     function confirmSection(dr) {
       if (state.busy || !dr.pending) return;
       var p = dr.pending;
+      if (queueBlocks(p.action, viewKey())) return; // 送った内容と requestId は残す
       var request = api.prepare(p.action, p.payload, p.requestId);
       dr.saveState = 'saving';
       paintSections();
