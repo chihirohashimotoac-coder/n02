@@ -420,6 +420,56 @@ test('同じブラウザーの 2 つ目のタブは保存待ちを持たず、�
   expect(seenB[1].respond).toBeTruthy();
 });
 
+test('2 つ目のタブの従来の書き込みが混雑で待っている間に、1 つ目のタブで保存待ちができたら、自動の送り直しを送らない', async ({ context, request }) => {
+  const sample = await publishedSample(request);
+  const a = await context.newPage();
+  await fakeOffline(a);
+  await routeAppsScript(a, request);
+  await interceptSaves(a, request, async ({ route }) => route.abort('failed'));
+  const tabA = await openGroupD(a, request, sample);
+  await setOffline(a, true);
+  const b = await context.newPage();
+  await routeAppsScript(b, request);
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const seenB = await interceptSaves(b, request, async ({ n, fail, pass }) => {
+    if (n > 1) return pass();
+    await gate;
+    await fail('BUSY', '他の更新処理が実行中です。');
+  });
+  const tabB = await openGroupD(b, request, sample, false);
+  await expect(b.getByText('このタブでは試合結果の確定も保存の応答を待ちます')).toBeVisible();
+  await enter(tabB.card(1), 3, 0);
+  await expect.poll(() => seenB.length).toBe(1);
+  // 1 回目が混雑で待っている間に、1 つ目のタブで同じ大会の保存待ちを作る
+  await enter(tabA.card(0), 3, 1);
+  await expect(tabA.card(0).locator('.queue-box')).toContainText('保存待ち');
+  release();
+  await expect(b.locator('#toast')).toContainText('試合結果の保存待ち・要確認が 1 件あります');
+  await delay(2000);
+  expect(seenB.length).toBe(1);
+  expect((await sampleMatch(request, sample, tabB.ids[1])).status).not.toBe('final');
+});
+
+test('保存待ちを持つタブを閉じて引き継いでも、2 つ目のタブで入力しかけた延期の理由を消さない', async ({ context, request }) => {
+  const sample = await publishedSample(request);
+  const a = await context.newPage();
+  await routeAppsScript(a, request);
+  await openGroupD(a, request, sample);
+  const b = await context.newPage();
+  await routeAppsScript(b, request);
+  const tabB = await openGroupD(b, request, sample, false);
+  await expect(b.getByText('このタブでは試合結果の確定も保存の応答を待ちます')).toBeVisible();
+  await tabB.card(2).getByRole('button', { name: /予定・延期/ }).click();
+  const reason = tabB.card(2).getByRole('textbox', { name: /理由/ }).first();
+  await reason.fill('会場の都合');
+  await reason.focus();
+  await a.close();
+  await delay(800);
+  await expect(reason).toHaveValue('会場の都合');
+  await expect(reason).toBeFocused();
+});
+
 test('混雑（BUSY）で待っている間に大会を離れたら送らず、開き直すと同じ requestId で送る', async ({ page, request }) => {
   const sample = await publishedSample(request);
   await routeAppsScript(page, request);
@@ -554,6 +604,8 @@ test('従来の方式（optimisticResults: false）では保存待ちを使わ�
   await enter(card(0), 3, 1);
   await expect(page.locator('#toast')).toContainText('結果を確定しました。');
   expect(seen[0].respond).toBeUndefined();
+  // 従来の保存でも入力したときの形式を添える（形式の変更の途中で読んだ画面の入力を、別の形式として保存しない）
+  expect(seen[0].payload.spec).toMatchObject({ format: 'legs' });
   expect(await queueItems(page)).toHaveLength(0);
   expect((await sampleMatch(request, sample, ids[0])).status).toBe('final');
 });
