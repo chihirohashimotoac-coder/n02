@@ -3,7 +3,7 @@
 // ダブルエリミネーション・スイス式・ポイントシリーズ: 作成 → 組み合わせ → 結果 → 閲覧ページ
 import { test, expect } from '@playwright/test';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { reset, routeAppsScript, expectNoHorizontalOverflow, ADMIN_KEY, fakeGoogle, googleLogin, ORGANIZER, openTab, openSettings, openCreate, chooseFormat } from './helpers.mjs';
+import { reset, routeAppsScript, expectNoHorizontalOverflow, ADMIN_KEY, fakeGoogle, googleLogin, ORGANIZER, openTab, openSettings, openCreate, chooseFormat, waitSaved } from './helpers.mjs';
 
 const ADMIN_PAGE = '/pages/admin/index.html';
 let initSeq = 0;
@@ -36,8 +36,11 @@ async function confirmNext(page) {
 async function confirmAll(page, max = 64) {
   await page.getByRole('button', { name: '試合結果', exact: true }).click();
   let n = 0;
+  // 勝ち抜き戦の次の試合は、前の試合の保存が済むまで「対戦待ち」（保存待ちの勝者では入力させない）。数える前に保存を待つ
+  await waitSaved(page);
   while ((await page.locator('.match-editor:not(.match-editor--final):not(.match-editor--pending)').count()) > 0) {
     await confirmNext(page);
+    await waitSaved(page);
     if (++n > max) throw new Error('試合が終わらない');
   }
   return n;

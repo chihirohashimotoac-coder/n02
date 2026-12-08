@@ -71,6 +71,32 @@ test('応答がない・送信直後に切れた: 同じ requestId で 1 回だ�
   }
 });
 
+test('結果が分からない送信の後に拒まれた（ログイン切れ・入力の誤りなど）: そのエラーに afterUnknown を付ける（前の送信で保存された可能性を呼び出し側に伝える）', async () => {
+  for (const first of ['timeout', 'network']) {
+    const s = scripted([first, { error: { code: 'AUTH_EXPIRED', message: 'ログインが切れました。' } }]);
+    await assert.rejects(createApi(s.runner, { timeouts: T, wait: noWait }).mutate('saveMatchResult', { matchId: 'M1' }), (err) => err.code === 'AUTH_EXPIRED' && err.afterUnknown === true);
+  }
+  // 1 回で拒まれたときは付けない
+  const s = scripted([{ error: { code: 'AUTH_EXPIRED' } }]);
+  await assert.rejects(createApi(s.runner, { timeouts: T, wait: noWait }).mutate('saveMatchResult', { matchId: 'M1' }), (err) => err.code === 'AUTH_EXPIRED' && !err.afterUnknown);
+});
+
+test('結果が分からない送信の後に、1 回目の結果を何も示さない拒否（保存先を開けなかった・保存待ちがあり送らなかった）: UNCONFIRMED にして同じ requestId を残す', async () => {
+  for (const code of ['STORAGE_UNAVAILABLE', 'QUEUE_WAITING']) {
+    const s = scripted(['timeout', { error: { code, message: 'x' } }, { data: { ok: 1 } }]);
+    const api = createApi(s.runner, { timeouts: T, wait: noWait });
+    let err;
+    await api.mutate('deleteEvent', { eventId: 'E1' }).catch((e) => (err = e));
+    assert.equal(err.code, 'UNCONFIRMED', code);
+    assert.equal(err.cause.code, code);
+    await err.resend();
+    assert.equal(new Set(s.calls.map((c) => c.requestId)).size, 1, code + ': 同じ requestId');
+  }
+  // 1 回目で拒まれたときは、そのまま（実行されていない）
+  const s = scripted([{ error: { code: 'STORAGE_UNAVAILABLE' } }]);
+  await assert.rejects(createApi(s.runner, { timeouts: T, wait: noWait }).mutate('deleteEvent', { eventId: 'E1' }), (err) => err.code === 'STORAGE_UNAVAILABLE');
+});
+
 test('確認できない: 送り直しても分からない・送り直しの応答が「1 回目で保存済み」を示す競合なら UNCONFIRMED（保存失敗とは言わない）', async () => {
   for (const [steps, why] of [
     [['timeout', 'timeout'], '2 回とも応答なし'],

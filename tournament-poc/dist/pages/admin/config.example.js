@@ -9,4 +9,6 @@ window.TPOC_ADMIN_CONFIG = {
   googleClientId: '000000000000-xxxxxxxx.apps.googleusercontent.com',
   // 任意: 通信の期限（ミリ秒）。書かなければ 読み込み 45 秒・保存 45 秒・復元など 120 秒
   // timeouts: { query: 45000, mutate: 45000, long: 120000 },
+  // 任意: false にすると、試合結果の確定を押したら保存の応答まで待つ従来の方式に戻す（既定は、保存待ちにして後ろで保存する）
+  // optimisticResults: false,
 };

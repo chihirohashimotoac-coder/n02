@@ -90,6 +90,8 @@ test('64 試合はそのまま 1 回で確定。65 試合は「64 試合を確�
   await expect(page.getByText('64 試合の結果を確定しました。').last()).toBeVisible();
   expect(seen.length).toBe(1);
   expect(seen[0].payload.results.length).toBe(64);
+  // 入力したときの形式を 1 件ずつ添える（形式の変更の途中で読んだ画面の入力を、別の形式として保存しない）
+  expect(seen[0].payload.results.every((r) => r.spec && r.spec.format && r.spec.bestOf)).toBe(true);
   const finals = await finalIds(request, s);
   expect(finals.size).toBe(64);
   // 保存した 64 試合は画面の順の先頭 64 試合。65 試合目の下書きは残る

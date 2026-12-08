@@ -116,11 +116,15 @@ function actionEventDetail_(ctx, payload) {
  * - built: { bundle, view } … afterEventChange_ が作った大会の構成要素と運営用の表示（includePrivate = true）
  * - publication: syncPublication_ が作った公開データ（snapshotBudget_ で同じものを作り直さない）
  */
-function eventDetail_(ctx, eventId, reuse) {
+function eventDetail_(ctx, eventId, reuse, opts) {
   var built = reuse && reuse.built && reuse.built.bundle.event.event_id === eventId ? reuse.built : null;
   var bundle = built ? built.bundle : collectEvent_(ctx, eventId);
   var view = built ? built.view : buildEventView_(bundle, true);
   var role = eventRole_(ctx.user, bundle.event, ctx);
+  // 差分応答（runMutation_ の detailDelta）の照合用。伏せる前の試合の表示から作る
+  var index = matchViewIndex_(view, role, bundle.event, ctx);
+  view.viewToken = index.token;
+  if (opts) opts.index = index;
   // 主催者の Google アカウントは、本人と管理者にだけ見せる（店舗スタッフ・共同主催者には出さない）
   if (role !== 'owner' && role !== 'admin') delete view.event.ownerEmail;
   view.event.role = role;
@@ -149,6 +153,12 @@ function eventDetail_(ctx, eventId, reuse) {
   view.season = seasonDetail_(ctx, bundle, view, role);
   view.snapshotBudget = snapshotBudget_(bundle, reuse && reuse.publication);
   view.publication = publicationStatus_(ctx, eventId);
+  // 差分応答では履歴を返さない（履歴のシートを読まない。運営画面は履歴タブを開くときに読み直す）
+  if (opts && opts.noHistory) {
+    view.historyOmitted = true;
+    return canSeeEmails_(role) ? view : redactActorLabels_(view, emailMasker_(ctx, bundle.event));
+  }
+  delete view.historyOmitted;
   view.history = ctx
     .table('History')
     .rows.filter(function (h) {
@@ -168,6 +178,84 @@ function eventDetail_(ctx, eventId, reuse) {
     });
   }
   return view;
+}
+
+/* ---------- 差分応答（試合結果の保存） ---------- */
+
+/** 大会の表示（buildEventView_）の中の試合の表示（matchView）か */
+function isMatchView_(o) {
+  return !!o && typeof o === 'object' && !Array.isArray(o) && typeof o.id === 'string' && o.id.indexOf('MAT-') === 0 && !!o.p1 && !!o.p2 && typeof o.status === 'string';
+}
+
+/** 段階（stages・互換用の groups）の中の試合の表示を順にたどる */
+function eachMatchView_(view, fn) {
+  var walk = function (node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) {
+        if (isMatchView_(node[i])) fn(node[i], node, i);
+        else walk(node[i]);
+      }
+      return;
+    }
+    Object.keys(node).forEach(function (k) {
+      if (isMatchView_(node[k])) fn(node[k], node, k);
+      else walk(node[k]);
+    });
+  };
+  walk(view.stages);
+  walk(view.groups);
+}
+
+/**
+ * 試合の表示の索引: 試合 ID → JSON と、全体の照合用の値（token）。
+ * token には見る人の役割・主催者のメールアドレス・見る人自身（メールアドレスの伏せ方は本人かどうかで変わる）も入れる
+ * （伏せ方が変わると、運営画面が持つ表示も変わるため。別の人の表示の token とは一致させない）。
+ * 同じ ID が違う内容で 2 か所に出たら ambiguous（差分は使わない）
+ */
+function matchViewIndex_(view, role, event, ctx) {
+  var json = {};
+  var user = (ctx && ctx.user) || {};
+  var self = user.kind === 'google' ? 'google:' + String(user.sub || '') + ':' + String(user.email || '').toLowerCase() : String(user.label || user.kind || '');
+  var parts = [String(role || ''), String((event && event.owner_email) || ''), self];
+  var ambiguous = false;
+  eachMatchView_(view, function (m) {
+    var s = JSON.stringify(m);
+    if (json[m.id] !== undefined && json[m.id] !== s) ambiguous = true;
+    json[m.id] = s;
+    parts.push(m.id, s);
+  });
+  return { json: json, token: md5Hex_(parts.join('\n')), ambiguous: ambiguous };
+}
+
+/** 段階の中に、差分の印と同じ形（{ $same: 文字列 } だけ）のデータがある（設定の値など）: 差分を使わない（運営画面が試合と取り違える） */
+function hasSamePlaceholder_(view) {
+  var found = false;
+  var walk = function (node) {
+    if (found || !node || typeof node !== 'object') return;
+    if (!Array.isArray(node) && typeof node.$same === 'string' && Object.keys(node).length === 1) {
+      found = true;
+      return;
+    }
+    (Array.isArray(node) ? node : Object.keys(node).map(function (k) { return node[k]; })).forEach(walk);
+  };
+  walk(view.stages);
+  walk(view.groups);
+  return found;
+}
+
+/**
+ * 差分応答: 運営画面が持つ表示（base = 保存前の token と同じ）から変わっていない試合を { $same: 試合 ID } に置き換える。
+ * 運営画面は手元の同じ ID の試合で埋め戻す（admin.js の applyDetailDelta）。埋め戻した結果は、全体を読み直した表示と同じになる
+ */
+function compactDetail_(detail, before, after) {
+  if (before.ambiguous || after.ambiguous || hasSamePlaceholder_(detail)) return null;
+  var changed = 0;
+  eachMatchView_(detail, function (m, parent, key) {
+    if (before.json[m.id] !== undefined && before.json[m.id] === after.json[m.id]) parent[key] = { $same: m.id };
+    else changed++;
+  });
+  return { base: before.token, token: after.token, changed: changed, detail: detail };
 }
 
 /* ---------- メールアドレスの返却範囲（監査 PR-03） ---------- */
@@ -674,8 +762,16 @@ function actionLogin_(ctx, payload) {
   cache.put(bucket, String(count + 1), 120);
   var id = verifyGoogleIdToken_(payload.idToken);
   var issued = issueSession_({ kind: 'google', sub: id.sub, email: id.email, emailAuthoritative: id.emailAuthoritative });
-  // sub は画面に返さない（サーバーのセッションにだけ置く）
-  return { session: issued.session, expiresAt: issued.expiresAt, email: id.email };
+  // sub は画面に返さない（サーバーのセッションにだけ置く）。運営画面の保存待ちの持ち主の印には、sub から作った値（queueOwner_）を返す
+  return { session: issued.session, expiresAt: issued.expiresAt, email: id.email, queueOwner: queueOwner_(id.sub) };
+}
+
+/**
+ * 運営画面の試合結果の保存待ち（端末に残す）の持ち主の印。Google アカウントごとに不変（sub から作る）で、sub そのものは返さない。
+ * メールアドレスは別のアカウントに使い回されうるので使わない
+ */
+function queueOwner_(sub) {
+  return sub ? md5Hex_('tpoc-queue-owner\n' + sub) : '';
 }
 
 /** 店舗スタッフ: 大会と管理パスワードを確かめてセッションを発行する */
@@ -752,6 +848,12 @@ function actionUpdateEvent_(ctx, payload) {
   var before = plain_(event);
   var status = payload.status;
   if (!EVENT_STATUS_LABEL[status]) throw appError_('VALIDATION', '大会の状態が不正です。');
+  // 進行状況の「終了にする」: 押した後（保存待ちの訂正など）に終わっていない試合ができていたら終了にしない（Codex 監査 B-20。
+  // 大会設定からの状態の変更は、従来どおり終わっていなくても選べる）
+  if (payload.requireComplete === true && status === EVENT_STATUS.FINISHED) {
+    var view = buildEventView_(collectEvent_(ctx, eventId), true);
+    if (!view.complete) throw appError_('LOCKED', '終わっていない段階があるため、大会を「終了」にしていません（' + view.completion.reasons.slice(0, 3).join(' / ') + '）。最新の内容を確かめてください。');
+  }
   event.name = cleanText_(payload.name, '大会名', ADMIN_CONFIG.MAX_EVENT_NAME_LENGTH);
   event.date_label = cleanText_(payload.dateLabel, '開催日', ADMIN_CONFIG.MAX_LABEL_LENGTH, { allowEmpty: true });
   event.notes = cleanText_(payload.notes, 'メモ', ADMIN_CONFIG.MAX_NOTE_LENGTH, { allowEmpty: true });
@@ -798,9 +900,11 @@ function actionUpdateRule_(ctx, payload) {
   var spec = parseRuleInput_(payload.rule || { format: rule.format === RULE_FORMAT.BEST_OF_SETS ? 'sets' : 'legs', bestOf: payload.bestOf, setBestOf: rule.set_best_of, provisional: payload.provisional });
   assertRuleChangeAllowed_(bundle, rule, spec);
   var before = plain_(rule);
+  var specsBefore = matchSpecs_(bundle);
   applyRule_(rule, spec, ctx.now);
   rule.rev = (rule.rev || 0) + 1;
   updateRecord_(rules, rule);
+  bumpChangedSpecs_(ctx, bundle, specsBefore);
   recordHistory_(ctx, 'rule.update', 'Rule', rule.rule_id, eventId, before, plain_(rule));
   return { eventId: eventId };
 }
@@ -1098,6 +1202,7 @@ function actionUpdateStage_(ctx, payload) {
   var matches = stageMatchesOf_(bundle, stage);
   var started = matches.some(matchStarted_);
   var before = plain_(stage);
+  var specsBefore = matchSpecs_(bundle);
   var changed = [];
   var set = function (key, value) {
     cfg[key] = value;
@@ -1260,6 +1365,7 @@ function actionUpdateStage_(ctx, payload) {
     }
   }
   saveStage_(ctx, stage, cfg, changed);
+  bumpChangedSpecs_(ctx, bundle, specsBefore);
   recordHistory_(ctx, 'stage.update', 'Stage', stage.stage_id, stage.event_id, before, plain_(stage));
   return { eventId: stage.event_id, stageId: stage.stage_id, started: started };
 }
@@ -2739,6 +2845,11 @@ function prepareMatchResult_(ctx, payload, shared) {
     throw appError_('DATA_CONFLICT', 'この試合の選手情報が不正なため保存できません。');
   }
   var spec = matchSpec_(bundle, match);
+  // 入力したときの試合の形式（運営画面が送る。古い画面は送らない）: 段階の設定の変更では試合の版が変わらないため、
+  // 形式が変わった後に古い形式の入力（保存待ちの自動送信を含む）を別の形式として数えない
+  if (payload.spec !== undefined && !sameMatchSpec_(payload.spec, spec)) {
+    throw appError_('CONFLICT', 'この試合の形式（Best of など）が別の画面で変わりました。最新の内容を確かめてから入力し直してください。');
+  }
   var sets = spec && spec.format === 'sets';
   var note = cleanText_(payload.note, '理由', ADMIN_CONFIG.MAX_NOTE_LENGTH, { allowEmpty: true });
   var input;
@@ -2843,7 +2954,8 @@ function actionSaveMatchResults_(ctx, payload) {
     if (match.event_id !== eventId) throw appError_('NOT_FOUND', '試合 が見つかりません。画面を再読み込みしてください。');
     if (match.status === MATCH_STATUS.FINAL) throw appError_('ALREADY_FINAL', '確定済みの試合が含まれています。画面を再読み込みしてください。');
     try {
-      return prepareMatchResult_(ctx, { matchId: matchId, rev: r.rev, status: MATCH_STATUS.FINAL, p1Legs: r.p1Legs, p2Legs: r.p2Legs, p1Sets: r.p1Sets, p2Sets: r.p2Sets }, shared);
+      // Codex 監査 B-9: 入力したときの形式（spec）を添えた結果は、形式が違えば（1 件でも）全件を保存しない
+      return prepareMatchResult_(ctx, { matchId: matchId, rev: r.rev, status: MATCH_STATUS.FINAL, p1Legs: r.p1Legs, p2Legs: r.p2Legs, p1Sets: r.p1Sets, p2Sets: r.p2Sets, spec: r.spec }, shared);
     } catch (e) {
       if (!e.appCode) throw e;
       var p1 = ctx.table('Players').byKey[match.player1_id];
@@ -3059,4 +3171,40 @@ function actionCreateSampleEvent_(ctx, payload) {
   }
   recordHistory_(ctx, 'event.sample', 'Event', eventId, eventId, null, { players: names.length, matches: matches.length, publish: publish });
   return { eventId: eventId, adminKey: created.adminKey };
+}
+
+/** 画面が入力したときの試合の形式と、今の形式が同じか */
+function sameMatchSpec_(sent, spec) {
+  if (!sent || typeof sent !== 'object' || !spec) return false;
+  if (sent.format !== spec.format || Number(sent.bestOf) !== Number(spec.bestOf)) return false;
+  return spec.format !== 'sets' || Number(sent.setBestOf) === Number(spec.setBestOf);
+}
+
+/** 大会の試合ごとの形式（matchSpec_）。形式の変更の前に取っておく */
+function matchSpecs_(bundle) {
+  var out = {};
+  bundle.matches.forEach(function (m) {
+    out[m.match_id] = JSON.stringify(matchSpec_(bundle, m));
+  });
+  return out;
+}
+
+/**
+ * 形式（Best of など）の変更では試合の行は変わらない。形式が変わった試合の版（rev）を上げて、変更の前に表示した版で
+ * 入れた結果（保存待ち・下書き・まとめて確定）を版の照合で拒む（古い形式の点数を新しい形式で数えない）。
+ * 形式を変えられるのは結果のない試合だけ（assertRuleChangeAllowed_・ラウンドの Best of の確かめ）なので、書き換えるのは版と更新日時だけ
+ */
+function bumpChangedSpecs_(ctx, bundle, before) {
+  var table = ctx.table('Matches');
+  var bumped = false;
+  bundle.matches.forEach(function (m) {
+    if (JSON.stringify(matchSpec_(bundle, m)) === before[m.match_id]) return;
+    m.rev = (m.rev || 0) + 1;
+    m.updated_at = ctx.now;
+    updateRecord_(table, m);
+    bumped = true;
+  });
+  // Codex 監査 B-8: 版を形式（Rules・Stages）より先に書く。途中で止まっても「新しい形式で古い版」を残さない
+  // （版だけ上がった状態は、古い版の入力を拒むだけで誤った結果にはならない）
+  if (bumped) ctx.commitFirst = (ctx.commitFirst || []).concat(['Matches']);
 }
