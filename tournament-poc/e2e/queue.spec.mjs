@@ -373,6 +373,8 @@ test('別のログインの保存待ちは送らず・消さず、そのログ�
   const { card } = await openGroupD(page, request, sample);
   await expect(card(0).locator('.queue-box')).toContainText('別のログインで入力した結果です');
   await expect(card(0).locator('input').nth(0)).toBeDisabled();
+  // 別のログインの保存待ちは、取り消し・破棄もさせない（入力した人の結果を消さない）
+  await expect(card(0).locator('.queue-box').getByRole('button')).toHaveCount(0);
   // 自分の結果は送れる（他人の保存待ちに巻き込まれない）
   await enter(card(1), 3, 0);
   await expect.poll(() => seen.length).toBe(1);
@@ -416,6 +418,51 @@ test('同じブラウザーの 2 つ目のタブは保存待ちを持たず、�
   await waitSaved(b);
   expect(seenB.length).toBe(2);
   expect(seenB[1].respond).toBeTruthy();
+});
+
+test('混雑（BUSY）で待っている間に大会を離れたら送らず、開き直すと同じ requestId で送る', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  const seen = await interceptSaves(page, request, async ({ fail, pass, n }) => (n === 1 ? fail('BUSY', '混み合っています。') : pass()));
+  const { ids, card } = await openGroupD(page, request, sample);
+  await enter(card(0), 3, 1);
+  await expect.poll(() => seen.length).toBe(1);
+  // 待っている間（1.5 秒）にホームへ移る
+  await page.evaluate(() => { location.hash = ''; });
+  await delay(2500);
+  expect(seen.length).toBe(1);
+  expect((await queueItems(page))[0]).toMatchObject({ state: 'pending' });
+  await page.goto(`${ADMIN_PAGE}#e=${sample.event.id}`);
+  await openD(page);
+  await waitSaved(page);
+  expect(seen.length).toBe(2);
+  expect(seen[1].requestId).toBe(seen[0].requestId);
+  expect((await sampleMatch(request, sample, ids[0])).status).toBe('final');
+});
+
+test('入力できなくなった試合（対戦待ちに戻った）の保存待ちも、試合結果タブの上で片付けられる', async ({ page, request }) => {
+  await reset(request, { configured: true });
+  await adminCall(request, 'initializeStorage');
+  const auth = await loginSession(request, ORGANIZER);
+  const id = (await adminCall(request, 'createEvent', { name: '保存待ちの片付け', template: 'elimination', rule: { format: 'legs', bestOf: 3 } }, auth)).data.eventId;
+  await adminCall(request, 'addPlayers', { eventId: id, names: ['選手1', '選手2', '選手3', '選手4'] }, auth);
+  let d = (await adminCall(request, 'eventDetail', { eventId: id }, auth)).data;
+  const sid = d.stages[0].id;
+  await adminCall(request, 'setEntrants', { eventId: id, stageId: sid, playerIds: d.players.map((x) => x.id) }, auth);
+  await adminCall(request, 'generateBracket', { eventId: id, stageId: sid }, auth);
+  d = (await adminCall(request, 'eventDetail', { eventId: id }, auth)).data;
+  const fin = d.stages[0].rounds[1].matches[0];
+  await seedQueue(page, [{ id: 'conflict-on-pending-0001', actor: actor(ORGANIZER), eventId: id, matchId: fin.id, state: 'attention', reason: 'conflict', at: Date.now(), payload: { matchId: fin.id, rev: fin.rev - 1, status: 'final', correction: false, p1Legs: '2', p2Legs: '0' } }]);
+  await routeAppsScript(page, request);
+  await fakeGoogle(page, request, ORGANIZER);
+  await page.goto(`${ADMIN_PAGE}#e=${id}`);
+  await googleLogin(page);
+  await page.getByRole('button', { name: '試合結果', exact: true }).click();
+  const panel = page.locator('section.panel', { hasText: '入力できなくなった試合の保存待ち（1 件）' });
+  await expect(panel).toBeVisible();
+  await panel.getByRole('button', { name: '破棄' }).click();
+  await expect(panel).toHaveCount(0);
+  expect(await queueItems(page)).toHaveLength(0);
 });
 
 test('2 つのタブ: 保存待ちのない大会なら、2 つ目のタブでも従来の保存で確定できる（別の端末と同じくサーバーの版で守る）', async ({ context, request }) => {

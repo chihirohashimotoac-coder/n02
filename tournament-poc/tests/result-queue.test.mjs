@@ -52,6 +52,17 @@ test('送っている途中で閉じた保存待ちは、開き直すと「結�
   assert.equal(createResultQueue(memoryStorage({ k: '{bad' }), 'k').list().length, 0);
 });
 
+test('状態を端末に書けたかを返す（送り始めたことを残せなければ送らない）', () => {
+  let ok = true;
+  const q = createResultQueue({ getItem: () => null, setItem: () => { if (!ok) throw new Error('QuotaExceededError'); } }, 'k');
+  const e = entry('a', 'E1', 'g:x');
+  q.add(e);
+  ok = false;
+  assert.equal(q.update(e, { state: 'sending' }), false);
+  ok = true;
+  assert.equal(q.update(e, { state: 'pending' }), true);
+});
+
 test('端末に書けないときは追加しない（呼び出し側が従来の保存にする）', () => {
   const q = createResultQueue({ getItem: () => null, setItem: () => { throw new Error('QuotaExceededError'); } }, 'k');
   assert.throws(() => q.add(entry('a', 'E1', 'g:x')));

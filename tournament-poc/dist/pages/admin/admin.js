@@ -197,7 +197,7 @@
       try {
         save();
       } catch (e) {
-        /* 上のとおり */
+        /* 書けなくても手元の状態は進める */
       }
     }
     return {
@@ -213,10 +213,15 @@
           throw err;
         }
       },
-      // 書き込めなくても手元の状態は進める（端末に残った古い状態は、開き直したときに同じ requestId で確かめる）
+      // 書き込めなくても手元の状態は進める（戻り値: 端末に書けたか）
       update: function (e, changes) {
         Object.assign(e, changes);
-        trySave();
+        try {
+          save();
+          return true;
+        } catch (err) {
+          return false;
+        }
       },
       remove: function (e) {
         list = list.filter(function (x) {
@@ -661,7 +666,9 @@
     }
     // 保存待ちの自動の送り直し（createApi の BUSY・通信の失敗）も、作ったときのログインでだけ送る（別のログインで送らない）
     var queueApi = createApi(function (request, ok, fail) {
-      if (principalKey() !== request.actor) return fail({ code: 'AUTH_CHANGED', message: 'ログインが変わったため送りませんでした' });
+      // 送らなかったことを、通信の失敗（結果が分からない）でなく、送る前の拒否として返す
+      if (principalKey() !== request.actor) return ok({ ok: false, error: { code: 'AUTH_CHANGED', message: 'ログインが変わったため送りませんでした' } });
+      if (!state.detail || state.detail.event.id !== request.eventId) return ok({ ok: false, error: { code: 'MOVED', message: '別の大会へ移ったため送りませんでした' } });
       return createFetchRunner(win, config.endpoint, currentAuth)(request, ok, fail);
     }, { timeouts: timeouts });
 
@@ -701,10 +708,8 @@
           return hold();
         });
       });
-    } else {
-      // shortcut: Web Locks のない古いブラウザーでは、どのタブも書き込める（新しい保存待ちは作らない。残っていた保存待ちは同じ requestId で送るので二重にならない）
-      becomeWriter();
     }
+    // Web Locks のないブラウザーでは保存待ちを持たない（従来の保存だけ。保存待ちは Web Locks のあるブラウザーでしか作られない）
 
     function toast(kind, text) {
       var item = el('div', { className: 'toast toast--' + kind, role: kind === 'error' ? 'alert' : 'status', text: text });
@@ -884,9 +889,17 @@
       if (state.busy) return Promise.resolve(null);
       // 試合結果の保存待ちがある大会の書き込みは、保存が終わる（要確認は確かめる）まで送らない（保存前の結果を前提にしない）。
       // 次期の照合は前期の保存待ちも
-      var waiting = state.eventId ? queueOf(state.eventId) : [];
-      var season = state.detail && state.detail.season;
-      if (action === 'reconcileNextSeason' && season && season.prevEventId) waiting = waiting.concat(queueOf(season.prevEventId));
+      // 送り直しは最初に送った画面の大会で確かめる。ログインの印が分からないときは、ほかのログインの分も
+      var sentEvent = String(sentFrom || viewKey()).split(':')[1] || state.eventId || '';
+      var all = !principalKey();
+      var waiting = sentEvent ? queueOf(sentEvent, all) : [];
+      var season = state.detail && state.detail.event.id === sentEvent ? state.detail.season : null;
+      if (action === 'reconcileNextSeason' && sentEvent !== state.eventId) {
+        // 前期の保存待ちを確かめられない（別の大会を開いている）
+        toast('error', '次期の照合は、元の大会を開いてからもう一度操作してください。');
+        return Promise.resolve(null);
+      }
+      if (action === 'reconcileNextSeason' && season && season.prevEventId) waiting = waiting.concat(queueOf(season.prevEventId, all));
       if (waiting.length) {
         var why = '試合結果の保存待ち・要確認が ' + waiting.length + ' 件あります。保存が終わってから（要確認は確かめてから）、もう一度操作してください。';
         toast('error', why);
@@ -952,6 +965,7 @@
     /* ---------- 保存待ちを送る（後ろで 1 件ずつ） ---------- */
 
     var queueSending = null; // 送っている保存待ち（1 件まで）
+    var queueStuck = false; // 端末に書けず送れない（知らせは 1 回）
     var queueSaved = 0; // 保存待ちが保存できた回数（ファイルに保存した後に結果が変わったかの確認）
     var READONLY_MESSAGE = '運営画面を別のタブでも開いているため、このタブでは試合結果の確定も保存の応答を待ちます（保存待ちは、先に開いたタブだけが送ります）。';
     var savedRun = 0; // 保存待ちが空になるまでに保存できた件数（まとめて 1 回知らせる）
@@ -985,11 +999,19 @@
       if (!queue || !writer || queueSending || !state.detail || (win.navigator && win.navigator.onLine === false)) return;
       var e = queue.next(state.detail.event.id, principalKey());
       if (!e) return;
+      // 送り始めたことを端末に残せなければ送らない（閉じた後に、送っていないものと取り違えないため）
+      if (!queue.update(e, { state: 'sending' })) {
+        queue.update(e, { state: 'pending' });
+        if (!queueStuck) toast('error', '端末に保存できないため、試合結果の保存待ちを送れません。ブラウザーの保存領域を空けてから読み込み直してください。');
+        queueStuck = true;
+        return;
+      }
+      queueStuck = false;
       var request = queueApi.prepare('saveMatchResult', e.payload, e.id);
       request.actor = e.actor;
+      request.eventId = e.eventId;
       if (state.detail.viewToken) request.respond = { delta: state.detail.viewToken };
       queueSending = e;
-      queue.update(e, { state: 'sending' });
       queueApi.send(request, !!e.unsure).then(
         function (data) {
           queueDone(e, data);
@@ -1013,7 +1035,8 @@
         savedRun = 0;
       }
       if (state.detail && state.detail.event.id === e.eventId) {
-        var next = data && data.detailDelta ? global.TPAdminIO.expandDetailDelta(state.detail, data.detailDelta) : data && data.detail;
+        // 送った後にログインが変わっていれば、応答の内容（送ったログインの見え方）は使わずに読み直す
+        var next = principalKey() !== e.actor ? null : data && data.detailDelta ? global.TPAdminIO.expandDetailDelta(state.detail, data.detailDelta) : data && data.detail;
         if (next) {
           setDetail(next);
           renderLater();
@@ -1026,6 +1049,11 @@
     function queueFailed(e, err) {
       queueSending = null;
       var unsure = !!e.unsure || !!(err && err.afterUnknown);
+      if (err && err.code === 'MOVED') {
+        // 送っていない（大会を開き直すと、同じ requestId で続きを送る）
+        queue.update(e, { state: 'pending', unsure: unsure });
+        return;
+      }
       var why = queueOutcome(err, unsure);
       if (why === 'retry') {
         // サーバーが混み合っていて実行していない: 少し待って送る
@@ -1060,7 +1088,7 @@
 
     /** 破棄する（back: 入力欄に戻す）。送っていない・サーバーが実行しないと答えたものだけ */
     function queueDrop(e, back) {
-      if (!queueDroppable(e) || queueSending === e) return;
+      if (!queueDroppable(e) || queueSending === e || e.actor !== principalKey()) return;
       queue.remove(e);
       var m = back ? queueBackMatch(e) : null;
       if (m) {
@@ -1084,7 +1112,7 @@
       var buttons = [];
       if (!queue) return el('div', { className: 'queue-box queue-box--' + e.state, role: 'status' }, [el('p', { className: 'small', text: text })]);
       if (mine && e.state === 'attention' && (e.reason === 'unknown' || e.reason === 'auth')) buttons.push(el('button', { className: 'btn btn--small btn--primary', type: 'button', text: 'サーバーで確かめる（同じ送信として送り直す）', onClick: function () { queueRetry(e); } }));
-      if (queueDroppable(e) && queueSending !== e) {
+      if (mine && queueDroppable(e) && queueSending !== e) {
         var back = !!queueBackMatch(e);
         if (back) buttons.push(el('button', { className: 'btn btn--small', type: 'button', text: e.state === 'pending' ? '取り消して入力欄に戻す' : '入力欄に戻す', onClick: function () { queueDrop(e, true); } }));
         if (e.state === 'attention' || !back) buttons.push(el('button', { className: 'btn btn--small btn--ghost', type: 'button', text: '破棄', onClick: function () { queueDrop(e, false); } }));
@@ -2012,7 +2040,7 @@
         if (epoch === mutationEpoch) return false;
         if (stillOn(eventId, actor, seq)) {
           state.detailRefreshing = false;
-          if (state.detail && !state.busy) render();
+          if (state.detail && !state.busy) (background ? renderLater : render)();
         }
         return true;
       };
@@ -3443,11 +3471,12 @@
       });
       filters.appendChild(chips2);
       wrap.appendChild(filters);
-      // 試合が見つからない保存待ち（組み合わせの作り直しなど）: ここで確かめる
+      // 試合が見つからない・入力できなくなった（実施なし・不戦・対戦待ち）試合の保存待ち: ここで確かめる
       var orphans = queueOf(d.event.id, true).filter(function (e) {
-        return !findMatchView(d, e.matchId);
+        var m = findMatchView(d, e.matchId);
+        return !m || m.status === 'void' || m.status === 'bye' || m.status === 'pending';
       });
-      if (orphans.length) wrap.appendChild(el('section', { className: 'panel' }, [el('h3', { text: '試合が見つからない保存待ち（' + orphans.length + ' 件）' })].concat(orphans.map(queueBox))));
+      if (orphans.length) wrap.appendChild(el('section', { className: 'panel' }, [el('h3', { text: '試合が見つからない・入力できなくなった試合の保存待ち（' + orphans.length + ' 件）' })].concat(orphans.map(queueBox))));
 
       var any = false;
       sections.forEach(function (sec) {
