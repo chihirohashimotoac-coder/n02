@@ -63,6 +63,16 @@ test('状態を端末に書けたかを返す（送り始めたことを残せ�
   assert.equal(q.update(e, { state: 'pending' }), true);
 });
 
+test('1 試合 1 件: 同じ試合の保存待ちがあれば足さない（例外。端末にも書かない）', () => {
+  let writes = 0;
+  const q = createResultQueue({ getItem: () => null, setItem: () => { writes++; } }, 'k');
+  q.add(entry('a', 'E1', 'g:x'));
+  const dup = { ...entry('b', 'E1', 'g:x'), matchId: q.list()[0].matchId };
+  assert.throws(() => q.add(dup));
+  assert.equal(q.list().length, 1);
+  assert.equal(writes, 1);
+});
+
 test('外すときも端末に書けなければ外さない（取り消した結果を、読み込み直した後に送らない）。保存できた後は手元から必ず外す', () => {
   let ok = true;
   const q = createResultQueue({ getItem: () => null, setItem: () => { if (!ok) throw new Error('QuotaExceededError'); } }, 'k');
@@ -98,6 +108,9 @@ test('結果の分類: 混雑は送り直し、結果が分からない・途中
   assert.equal(queueOutcome({ code: 'VALIDATION' }), 'rejected');
   // 前の送信の結果が分からないまま拒まれた: 前の送信で保存されたかもしれない
   assert.equal(queueOutcome({ code: 'VALIDATION' }, true), 'conflict');
+  assert.equal(queueOutcome({ code: 'NOT_FOUND' }, true), 'conflict');
+  // 試合の版を確かめる前の拒否（移行が要る・権限・不明）は 1 回目の結果を示さない: 結果不明のまま（同じ requestId で確かめる）
+  for (const code of ['MIGRATION_REQUIRED', 'FORBIDDEN', 'BAD_REQUEST', 'SOMETHING_NEW']) assert.equal(queueOutcome({ code }, true), 'unknown', code);
   // ログインが変わって送らなかった（前の送信の結果が分からなければ unsure のまま。破棄させない）
   assert.equal(queueOutcome({ code: 'AUTH_CHANGED' }, true), 'auth');
   assert.equal(queueDroppable({ state: 'attention', reason: 'auth', unsure: true }), false);
