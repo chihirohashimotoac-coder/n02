@@ -496,6 +496,56 @@ test('入力できなくなった試合（対戦待ちに戻った）の保存�
   expect(await queueItems(page)).toHaveLength(0);
 });
 
+test('結果が分からないままの保存待ちは、大会を読み込めて試合がなくなっていたときだけ破棄できる。同じ試合に別のログインの保存待ちがあっても、自分の分を先に出す', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  const ids = sample.groups[3].matches.map((m) => m.id);
+  const m = await sampleMatch(request, sample, ids[0]);
+  const unknownOf = (id, matchId) => ({ id, actor: actor(ORGANIZER), eventId: sample.event.id, matchId, state: 'attention', reason: 'unknown', unsure: true, at: Date.now(), payload: { matchId, rev: 1, status: 'final', correction: false, p1Legs: '3', p2Legs: '0' } });
+  await seedQueue(page, [
+    { id: 'foreign-first-00001', actor: actor('someone-else@example.org'), eventId: sample.event.id, matchId: m.id, state: 'pending', at: Date.now(), payload: { matchId: m.id, rev: m.rev, status: 'final', correction: false, p1Legs: '0', p2Legs: '3' } },
+    unknownOf('mine-unknown-00001', m.id),
+    unknownOf('mine-gone-0000001', 'MAT-GONE-000000'),
+  ]);
+  await routeAppsScript(page, request);
+  await interceptSaves(page, request, async ({ fail }) => fail('NOT_FOUND', '見つかりません。'));
+  const { card } = await openGroupD(page, request, sample);
+  // 自分の要確認（結果不明）: 同じ requestId で確かめるだけ（破棄させない）
+  await expect(card(0).locator('.queue-box')).toContainText('要確認（3-0）');
+  await expect(card(0).getByRole('button', { name: /サーバーで確かめる/ })).toBeVisible();
+  await expect(card(0).getByRole('button', { name: '破棄' })).toHaveCount(0);
+  // 試合がなくなった: 破棄できる
+  await page.getByRole('button', { name: '試合結果', exact: true }).click();
+  const panel = page.locator('section.panel', { hasText: '試合が見つからない・入力できなくなった試合の保存待ち' });
+  await panel.getByRole('button', { name: '破棄' }).click();
+  await expect(panel).toHaveCount(0);
+  // 確かめても見つからない（権限を外されたなど。版を確かめる前の拒否）: 結果不明のまま
+  await card(0).getByRole('button', { name: /サーバーで確かめる/ }).click();
+  await expect(card(0).locator('.queue-box')).toContainText('保存できたか分かりません');
+  await expect(card(0).getByRole('button', { name: '破棄' })).toHaveCount(0);
+});
+
+test('後ろの保存の応答で、並べ替えかけた手動の順位を消さない', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  let release;
+  const gate = new Promise((r) => (release = r));
+  await interceptSaves(page, request, async ({ pass }) => {
+    await gate;
+    await pass();
+  });
+  const { card } = await openGroupD(page, request, sample);
+  await enter(card(0), 3, 1);
+  await openTab(page, '組み合わせ');
+  const box = page.locator('.manual-order').last();
+  const first = (await box.locator('.tb-item').first().textContent()).replace(/^1\. /, '');
+  await box.getByRole('button', { name: first + ' を下へ' }).click();
+  await expect(box.locator('.tb-item').nth(1)).toHaveText('2. ' + first);
+  release();
+  await waitSaved(page);
+  await delay(500);
+  await expect(page.locator('.manual-order').last().locator('.tb-item').nth(1)).toHaveText('2. ' + first);
+});
+
 test('保存待ちがある大会では、ほかの書き込み（まとめて確定・予定の保存など）を送らずに理由を出す', async ({ page, request }) => {
   const sample = await publishedSample(request);
   await routeAppsScript(page, request);

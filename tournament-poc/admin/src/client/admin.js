@@ -251,9 +251,9 @@
     // INTERNAL は書き込んだ後の失敗のこともある
     if (code === 'UNCONFIRMED' || code === 'INTERNAL') return 'unknown';
     if (/^AUTH_/.test(code)) return 'auth';
-    // 前の送信の結果が分からないまま拒まれた: 試合の版を確かめた後の拒否（入力の誤り）・試合や大会がない、なら
-    // サーバーの内容を見て片付けられる（競合）。それより前の拒否（移行が要る・権限など）は 1 回目の結果を示さない
-    if (unsure) return cause === 'VALIDATION' || cause === 'NOT_FOUND' || cause === 'DATA_CONFLICT' ? 'conflict' : 'unknown';
+    // 前の送信の結果が分からないまま拒まれた: 試合の版を確かめた後の入力の誤りなら、1 回目も保存されていない（競合として片付けられる）。
+    // ほかの拒否（見つからない（権限を外されたときも）・移行が要る・権限など）は 1 回目の結果を示さない
+    if (unsure) return cause === 'VALIDATION' ? 'conflict' : 'unknown';
     return 'rejected';
   }
 
@@ -658,7 +658,7 @@
     var classicGuard = null; // 送っている従来の書き込み（runMutation。自動の送り直しの直前にも保存待ちを確かめ直す）
     var api = createApi(function (request, ok, fail) {
       // 送らなかったことを、通信の失敗（結果が分からない）でなく、送る前の拒否として返す
-      var waiting = request.requestId && classicGuard ? queueWaiting(classicGuard.action, classicGuard.sentFrom) : '';
+      var waiting = !request.requestId ? '' : readOnlyTab() ? READONLY_MESSAGE : classicGuard ? queueWaiting(classicGuard.action, classicGuard.sentFrom) : '';
       if (waiting) return ok({ ok: false, error: { code: 'QUEUE_WAITING', message: waiting } });
       return fetchRunner(request, ok, fail);
     }, { timeouts: timeouts });
@@ -700,11 +700,16 @@
     /** 今のログインの書き込みの鍵を求める（描くたびに呼ぶ。ログインごとに 1 回だけ） */
     function syncWriter() {
       var key = principalKey();
-      if (!locks || !key || asked[key]) return;
-      asked[key] = true;
+      if (!locks || !key) return Promise.resolve();
+      if (asked[key]) return asked[key];
+      var decided;
+      asked[key] = new Promise(function (resolve) {
+        decided = resolve;
+      });
       locks.request(LOCK_PREFIX + key, { ifAvailable: true }, function (lock) {
         if (!lock) {
           denied[key] = true; // 同じログインの別のタブが書き込んでいる: 閲覧だけ
+          decided();
           return renderLater();
         }
         var q = null;
@@ -714,10 +719,12 @@
           q = null; // 端末に保存できない環境: 従来の保存だけ
         }
         held[key] = { queue: q };
+        decided();
         renderLater(); // 入力しかけた欄を消さない
         pumpQueue();
         return new Promise(function () {}); // タブを閉じるまで持つ
       });
+      return asked[key];
     }
     /** 今のログインの保存待ち（このタブが書き込めるときだけ） */
     function myQueue() {
@@ -1030,10 +1037,15 @@
         return e.eventId === eventId && (all || e.actor === me);
       });
     }
+    /** 試合の保存待ち（今のログインの分を先に。自分の要確認を操作できるように） */
     function queueByMatch(matchId) {
-      return queueList().filter(function (e) {
+      var list = queueList().filter(function (e) {
         return e.matchId === matchId;
-      })[0];
+      });
+      var me = principalKey();
+      return list.filter(function (e) {
+        return e.actor === me;
+      })[0] || list[0];
     }
 
     /** 開いている大会・今のログインの一番古い保存待ちを送る（要確認・送信中があれば送らない） */
@@ -1133,10 +1145,18 @@
       return m && m.rev === e.payload.rev ? m : null;
     }
 
+    /**
+     * 結果が分からないまま、試合がなくなった（その大会を読み込めて、試合がない）: 保存できる試合がないので破棄できる
+     * （大会を読み込めない（権限を外されたなど）ときは確かめられないので、破棄させない）
+     */
+    function queueGone(e) {
+      return !!(e.unsure && e.state === 'attention' && state.detail && state.detail.event.id === e.eventId && !findMatchView(state.detail, e.matchId));
+    }
+
     /** 破棄する（back: 入力欄に戻す）。送っていない・サーバーが実行しないと答えたものだけ */
     function queueDrop(e, back) {
       var queue = myQueue();
-      if (!queue || !queueDroppable(e) || queueSending === e || e.actor !== principalKey()) return;
+      if (!queue || !(queueDroppable(e) || queueGone(e)) || queueSending === e || e.actor !== principalKey()) return;
       var m = back ? queueBackMatch(e) : null;
       if (back && !m) {
         // 描き直す前の古いボタン: 試合の内容が変わったので戻さない（保存待ちは残す）
@@ -1166,7 +1186,7 @@
       var buttons = [];
       if (!own) return el('div', { className: 'queue-box queue-box--' + e.state, role: 'status' }, [el('p', { className: 'small', text: text })]);
       if (mine && e.state === 'attention' && (e.reason === 'unknown' || e.reason === 'auth')) buttons.push(el('button', { className: 'btn btn--small btn--primary', type: 'button', text: 'サーバーで確かめる（同じ送信として送り直す）', onClick: function () { queueRetry(e); } }));
-      if (mine && queueDroppable(e) && queueSending !== e) {
+      if (mine && (queueDroppable(e) || queueGone(e)) && queueSending !== e) {
         var back = !!queueBackMatch(e);
         if (back) buttons.push(el('button', { className: 'btn btn--small', type: 'button', text: e.state === 'pending' ? '取り消して入力欄に戻す' : '入力欄に戻す', onClick: function () { queueDrop(e, true); } }));
         if (e.state === 'attention' || !back) buttons.push(el('button', { className: 'btn btn--small btn--ghost', type: 'button', text: '破棄', onClick: function () { queueDrop(e, false); } }));
@@ -1960,7 +1980,15 @@
         .query('bootstrap')
         .then(function (data) {
           if (!done()) return;
-          if (needsLink(data)) return linkAccount().then(loadBoot);
+          if (needsLink(data)) {
+            // 自動の紐付けも書き込み: 閲覧だけのタブではしない（書き込めるタブが紐付ける）
+            return syncWriter()
+              .then(function () {
+                if (!readOnlyTab()) return linkAccount();
+                linkedSessions[currentAuth().session] = true;
+              })
+              .then(loadBoot);
+          }
           var refreshed = !!state.boot && state.bootActor === actor;
           state.boot = data;
           state.bootActor = actor;
@@ -2337,6 +2365,8 @@
     function renderLater() {
       var typing = Array.prototype.some.call(root.querySelectorAll('input,select,textarea'), function (n) {
         return n.tpocBase !== undefined && fieldValue(n) !== n.tpocBase && !/^me-/.test(n.id || '');
+      }) || Array.prototype.some.call(root.querySelectorAll('.manual-order'), function (n) {
+        return n.tpocDirty; // 並べ替えかけた手動の順位（保存するまで描き直しを待つ）
       });
       if (typing) paintQueueCount();
       else render();
@@ -2350,7 +2380,7 @@
       var revoke = renderRevokeNotice();
       if (revoke) root.appendChild(revoke);
       syncWriter();
-      if (denied[principalKey()]) root.appendChild(el('p', { className: 'panel notice', role: 'status', text: READONLY_MESSAGE }));
+      if (denied[principalKey()] && readOnlyTab()) root.appendChild(el('p', { className: 'panel notice', role: 'status', text: READONLY_MESSAGE }));
       var mode = state.route.mode;
       if (mode === 'invalid') {
         root.appendChild(renderMessage('URL が正しくありません', 'URL が途中で切れていないか確認してください。'));
@@ -5206,8 +5236,8 @@
           box.appendChild(
             el('div', { className: 'row row--tight' }, [
               el('span', { className: 'tb-item', text: i + 1 + '. ' + nameOf[pid] }),
-              el('button', { className: 'btn btn--small', type: 'button', text: '↑', 'aria-label': nameOf[pid] + ' を上へ', disabled: i === 0, onClick: function () { order.splice(i - 1, 0, order.splice(i, 1)[0]); draw(); } }),
-              el('button', { className: 'btn btn--small', type: 'button', text: '↓', 'aria-label': nameOf[pid] + ' を下へ', disabled: i === order.length - 1, onClick: function () { order.splice(i + 1, 0, order.splice(i, 1)[0]); draw(); } }),
+              el('button', { className: 'btn btn--small', type: 'button', text: '↑', 'aria-label': nameOf[pid] + ' を上へ', disabled: i === 0, onClick: function () { order.splice(i - 1, 0, order.splice(i, 1)[0]); box.tpocDirty = true; draw(); } }),
+              el('button', { className: 'btn btn--small', type: 'button', text: '↓', 'aria-label': nameOf[pid] + ' を下へ', disabled: i === order.length - 1, onClick: function () { order.splice(i + 1, 0, order.splice(i, 1)[0]); box.tpocDirty = true; draw(); } }),
             ])
           );
         });

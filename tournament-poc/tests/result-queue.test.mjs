@@ -108,9 +108,9 @@ test('結果の分類: 混雑は送り直し、結果が分からない・途中
   assert.equal(queueOutcome({ code: 'VALIDATION' }), 'rejected');
   // 前の送信の結果が分からないまま拒まれた: 前の送信で保存されたかもしれない
   assert.equal(queueOutcome({ code: 'VALIDATION' }, true), 'conflict');
-  assert.equal(queueOutcome({ code: 'NOT_FOUND' }, true), 'conflict');
-  // 試合の版を確かめる前の拒否（移行が要る・権限・不明）は 1 回目の結果を示さない: 結果不明のまま（同じ requestId で確かめる）
-  for (const code of ['MIGRATION_REQUIRED', 'FORBIDDEN', 'BAD_REQUEST', 'SOMETHING_NEW']) assert.equal(queueOutcome({ code }, true), 'unknown', code);
+  // 試合の版を確かめる前の拒否（見つからない（権限を外されたときも）・移行が要る・権限・不明）は 1 回目の結果を示さない:
+  // 結果不明のまま（同じ requestId で確かめる。試合がなくなったと読み込みで確かめられたら破棄できる）
+  for (const code of ['NOT_FOUND', 'DATA_CONFLICT', 'MIGRATION_REQUIRED', 'FORBIDDEN', 'BAD_REQUEST', 'SOMETHING_NEW']) assert.equal(queueOutcome({ code }, true), 'unknown', code);
   // ログインが変わって送らなかった（前の送信の結果が分からなければ unsure のまま。破棄させない）
   assert.equal(queueOutcome({ code: 'AUTH_CHANGED' }, true), 'auth');
   assert.equal(queueDroppable({ state: 'attention', reason: 'auth', unsure: true }), false);
