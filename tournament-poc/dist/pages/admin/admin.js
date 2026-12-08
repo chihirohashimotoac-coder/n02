@@ -2360,14 +2360,16 @@
     }
 
     /**
-     * 利用者の操作でない描き直し（後ろの保存の応答）。描き直すと消える入力（下書きに残らない欄に入れかけた値）があれば、
-     * 次の描き直しまで待つ（件数の表示だけ更新する）。試合結果の点数の欄（me-）は下書き（state.drafts）から戻る
+     * 利用者の操作でない描き直し（後ろの保存の応答）。大会の画面で描き直すのは「試合結果」「進行状況」のタブだけ
+     * （ほかのタブには手元だけで持つ編集（並べ替え・加減点の行など）があるので、件数の表示だけ更新し、次の操作で描き直す）。
+     * そのタブでも、描き直すと消える入力（下書きに残らない欄に入れかけた値）があれば次の描き直しまで待つ。
+     * 試合結果の点数の欄（me-）は下書き（state.drafts）から戻る
      */
     function renderLater() {
-      var typing = Array.prototype.some.call(root.querySelectorAll('input,select,textarea'), function (n) {
+      var view = root.querySelector('[data-tab]');
+      var otherTab = !!view && !/^(matches|progress)$/.test(view.getAttribute('data-tab') || '');
+      var typing = otherTab || Array.prototype.some.call(root.querySelectorAll('input,select,textarea'), function (n) {
         return n.tpocBase !== undefined && fieldValue(n) !== n.tpocBase && !/^me-/.test(n.id || '');
-      }) || Array.prototype.some.call(root.querySelectorAll('.manual-order'), function (n) {
-        return n.tpocDirty; // 並べ替えかけた手動の順位（保存するまで描き直しを待つ）
       });
       if (typing) paintQueueCount();
       else render();
@@ -3869,13 +3871,13 @@
       }
       var need = fixed ? spec.bestOf : legsToWin(spec.bestOf);
       var draft = state.drafts[m.id];
-      if (draft && (draft.rev !== m.rev || locked)) {
-        // 別の画面で更新された・確定済みになった試合の下書きは捨てる
+      if (draft && (draft.rev !== m.rev || (m.storedStatus === 'final' && !editing))) {
+        // 別の画面で更新された・確定済みになった試合の下書きは捨てる（保存待ちで止めているだけなら残す）
         delete state.drafts[m.id];
         draft = null;
       }
       var qp = q ? q.payload : null;
-      var queued = qp ? { p1: sets ? qp.p1Sets : qp.p1Legs, p2: sets ? qp.p2Sets : qp.p2Legs, l1: qp.p1Legs, l2: qp.p2Legs } : null;
+      var queued = qp && m.storedStatus !== 'final' ? { p1: sets ? qp.p1Sets : qp.p1Legs, p2: sets ? qp.p2Sets : qp.p2Legs, l1: qp.p1Legs, l2: qp.p2Legs } : null;
       var pick = function (key, stored) {
         return queued ? queued[key] : draft ? draft[key] : stored;
       };
@@ -5237,8 +5239,8 @@
           box.appendChild(
             el('div', { className: 'row row--tight' }, [
               el('span', { className: 'tb-item', text: i + 1 + '. ' + nameOf[pid] }),
-              el('button', { className: 'btn btn--small', type: 'button', text: '↑', 'aria-label': nameOf[pid] + ' を上へ', disabled: i === 0, onClick: function () { order.splice(i - 1, 0, order.splice(i, 1)[0]); box.tpocDirty = true; draw(); } }),
-              el('button', { className: 'btn btn--small', type: 'button', text: '↓', 'aria-label': nameOf[pid] + ' を下へ', disabled: i === order.length - 1, onClick: function () { order.splice(i + 1, 0, order.splice(i, 1)[0]); box.tpocDirty = true; draw(); } }),
+              el('button', { className: 'btn btn--small', type: 'button', text: '↑', 'aria-label': nameOf[pid] + ' を上へ', disabled: i === 0, onClick: function () { order.splice(i - 1, 0, order.splice(i, 1)[0]); draw(); } }),
+              el('button', { className: 'btn btn--small', type: 'button', text: '↓', 'aria-label': nameOf[pid] + ' を下へ', disabled: i === order.length - 1, onClick: function () { order.splice(i + 1, 0, order.splice(i, 1)[0]); draw(); } }),
             ])
           );
         });

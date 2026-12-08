@@ -306,6 +306,9 @@ test('同じ試合を別の人が先に確定していた: 上書きせず要確
   await expect(card(0).locator('.queue-box')).toContainText('要確認（3-1）: サーバーの内容が変わっていたため保存しませんでした');
   // 試合の版が変わったので、入力した点数を入力欄に戻さない（別の人の結果を、その結果を見ないまま上書きさせない）
   await expect(card(0).getByRole('button', { name: '入力欄に戻す' })).toHaveCount(0);
+  // 確定済みの試合の点数の欄はサーバーの点数（勝者の表示と食い違わせない。送った点数は要確認の欄に出す）
+  await expect(card(0).locator('input').nth(0)).toHaveValue('0');
+  await expect(card(0).locator('input').nth(1)).toHaveValue('3');
   await card(0).getByRole('button', { name: '破棄' }).click();
   await expect(card(0).locator('.queue-box')).toHaveCount(0);
   const s = await sampleMatch(request, sample, ids[0]);
@@ -544,6 +547,59 @@ test('後ろの保存の応答で、並べ替えかけた手動の順位を消�
   await waitSaved(page);
   await delay(500);
   await expect(page.locator('.manual-order').last().locator('.tb-item').nth(1)).toHaveText('2. ' + first);
+});
+
+test('後ろの保存の応答で、ほかのタブ（形式）の追加しかけた加減点を消さない（描き直すのは試合結果・進行状況のタブだけ）', async ({ page, request }) => {
+  await reset(request, { configured: true });
+  await adminCall(request, 'initializeStorage');
+  const auth = await loginSession(request, ORGANIZER);
+  const id = (await adminCall(request, 'createEvent', { name: '加減点のリーグ', template: 'league', divisions: 1, rule: { format: 'legs', bestOf: 5 } }, auth)).data.eventId;
+  await adminCall(request, 'addPlayers', { eventId: id, names: ['選手A', '選手B', '選手C', '選手D'] }, auth);
+  const st = (await adminCall(request, 'eventDetail', { eventId: id }, auth)).data.stages[0];
+  await adminCall(request, 'autoAssign', { eventId: id, stageId: st.id }, auth);
+  await adminCall(request, 'generateMatches', { eventId: id, stageId: st.id }, auth);
+  await routeAppsScript(page, request);
+  let release;
+  const gate = new Promise((r) => (release = r));
+  await interceptSaves(page, request, async ({ pass }) => {
+    await gate;
+    await pass();
+  });
+  await fakeGoogle(page, request, ORGANIZER);
+  await page.goto(`${ADMIN_PAGE}#e=${id}`);
+  await googleLogin(page);
+  await page.getByRole('button', { name: '試合結果', exact: true }).click();
+  await enter(page.locator('.match-editor').first(), 3, 1);
+  await openTab(page, '形式');
+  const adj = page.locator('.adjustments').first();
+  await adj.getByRole('textbox', { name: '加減点の理由' }).fill('遅刻');
+  await adj.getByRole('button', { name: '追加' }).click();
+  await expect(adj.locator('.tb-item').first()).toContainText('遅刻');
+  release();
+  await waitSaved(page);
+  await delay(500);
+  await expect(page.locator('.adjustments').first().locator('.tb-item').first()).toContainText('遅刻');
+});
+
+test('同じ試合に別のログインの保存待ちがあっても、自分の下書きを捨てない（版が同じなら、止めているだけ）', async ({ page, request }) => {
+  const sample = await publishedSample(request);
+  await routeAppsScript(page, request);
+  await interceptSaves(page, request, async ({ pass }) => pass());
+  const { ids, card } = await openGroupD(page, request, sample);
+  await card(0).locator('input').nth(0).fill('2');
+  await card(0).locator('input').nth(1).fill('1');
+  const m = await sampleMatch(request, sample, ids[0]);
+  const key = 'tpoc-queue:' + ADMIN_ENDPOINT + ':' + actor('someone-else@example.org');
+  await page.evaluate(({ key, entry }) => localStorage.setItem(key, JSON.stringify([entry])), { key, entry: { id: 'foreign-later-00001', actor: actor('someone-else@example.org'), eventId: sample.event.id, matchId: m.id, state: 'pending', at: Date.now(), payload: { matchId: m.id, rev: m.rev, status: 'final', correction: false, p1Legs: '0', p2Legs: '3' } } });
+  await enter(card(1), 3, 0);
+  await expect(card(1).locator('.status')).toHaveText('確定済み');
+  await expect(card(0).locator('.queue-box')).toContainText('別のログインで入力した結果です');
+  // 別のログインの保存待ちがなくなると、自分の下書きが戻る
+  await page.evaluate((key) => localStorage.removeItem(key), key);
+  await enter(card(2), 3, 0);
+  await waitSaved(page);
+  await expect(card(0).locator('input').nth(0)).toHaveValue('2');
+  await expect(card(0).locator('input').nth(1)).toHaveValue('1');
 });
 
 test('保存待ちがある大会では、ほかの書き込み（まとめて確定・予定の保存など）を送らずに理由を出す', async ({ page, request }) => {
